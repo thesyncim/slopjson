@@ -475,9 +475,7 @@ func copyStringPrefix(dst, src []byte) int {
 
 //go:noinline
 func copyStringPrefixScalar(dst, src []byte) int {
-	end := scanStringSpecialScalar(src, 0)
-	copy(dst, src[:end])
-	return end
+	return copyStringPrefixSWAR(dst, src)
 }
 
 // copyShortBytes copies n bytes (0 <= n < 16) without invoking runtime.memmove.
@@ -654,11 +652,6 @@ func copyHTMLStringPrefix(dst, src []byte) int {
 		return copyHTMLStringPrefixSWAR(dst, src)
 	}
 	return copyHTMLStringPrefixSIMD(dst, src)
-}
-
-//go:noinline
-func copyHTMLStringPrefixScalar(dst, src []byte) int {
-	return copyHTMLStringPrefixSWAR(dst, src)
 }
 
 //go:noinline

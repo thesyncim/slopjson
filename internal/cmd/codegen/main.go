@@ -307,9 +307,9 @@ func encodeBody(op operation, src, node, action string) []string {
 	case "struct", "slice", "array", "map":
 		return []string{fmt.Sprintf("%se.encode%s(%s, %s)", action, op.name, node, src)}
 	case "any":
-		return []string{action + "e.encodeAny(" + src + ")"}
+		return []string{action + "e.encodeAnyValue(*(*any)(" + src + "), false)"}
 	case "anyInline":
-		return []string{action + "e.encodeAnyInline(" + src + ")"}
+		return []string{action + "e.encodeAnyValue(*(*any)(" + src + "), true)"}
 	case "quoted":
 		return []string{action + "e.encodeQuoted(" + node + ", " + src + ")"}
 	case "marshaler":
