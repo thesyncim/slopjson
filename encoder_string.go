@@ -15,7 +15,7 @@ const encodeHexDigits = "0123456789abcdef"
 // jsonEscapeWordNoHTML and jsonEscapeWordHTML pack the complete JSON output
 // for every ASCII byte (< 128) into a single uint64:
 //   - bits 0..47:  little-endian output bytes (1 byte verbatim for clean ASCII,
-//                  2 bytes for \", \\, \b, \f, \n, \r, \t, or 6 bytes for \u00xx)
+//     2 bytes for \", \\, \b, \f, \n, \r, \t, or 6 bytes for \u00xx)
 //   - bits 56..63: output byte length (1, 2, or 6)
 //
 // Storing clean ASCII bytes as length-1 entries makes SWAR bitmask draining
@@ -281,6 +281,9 @@ func appendEncodedJSONBytesTailNoHTML(dst, src []byte, first int, copiedPrefix b
 	if src[first] >= 0x80 && n-first >= 32 && validUTF8NoLineSeparatorFast(src[first:]) {
 		return appendEncodedJSONBytesCleanUTF8(dst, src, first, false)
 	}
+	if avail, rem := cap(dst)-len(dst), n-first; avail >= rem+1 && avail < rem*6+8 {
+		return appendEncodedJSONBytesExact(dst, src, first, false)
+	}
 	i := first
 	for i < n {
 		chunkEnd := n
@@ -433,6 +436,9 @@ func appendEncodedJSONBytesTailHTML(dst, src []byte, first int, copiedPrefix boo
 	}
 	if src[first] >= 0x80 && n-first >= 32 && validUTF8NoLineSeparatorFast(src[first:]) {
 		return appendEncodedJSONBytesCleanUTF8(dst, src, first, true)
+	}
+	if avail, rem := cap(dst)-len(dst), n-first; avail >= rem+1 && avail < rem*6+8 {
+		return appendEncodedJSONBytesExact(dst, src, first, true)
 	}
 	i := first
 	for i < n {
@@ -588,6 +594,56 @@ func appendEncodedJSONBytesCleanUTF8(dst, src []byte, first int, escapeHTML bool
 			dst = append(dst, '\\', 'u', '0', '0', encodeHexDigits[c>>4], encodeHexDigits[c&0xF])
 		}
 		i++
+		start = i
+	}
+	dst = append(dst, src[start:]...)
+	return append(dst, '"')
+}
+
+// appendEncodedJSONBytesExact encodes src[first:] plus the closing quote into
+// dst without speculative over-allocation, guaranteeing zero allocations when
+// cap(dst) matches the exact encoded length.
+//
+//go:noinline
+func appendEncodedJSONBytesExact(dst, src []byte, first int, escapeHTML bool) []byte {
+	start := first
+	for i := first; i < len(src); {
+		if escapeHTML {
+			i = scanEncodedHTMLSpecialFast(src, i)
+		} else {
+			i = scanStringSpecial(src, i)
+		}
+		if i >= len(src) {
+			break
+		}
+		dst = append(dst, src[start:i]...)
+		c := src[i]
+		if c < 0x80 {
+			ew := jsonEscapeWordHTML[c]
+			if ew>>56 == 2 {
+				dst = append(dst, '\\', byte(ew>>8))
+			} else {
+				dst = append(dst, '\\', 'u', '0', '0', encodeHexDigits[c>>4], encodeHexDigits[c&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRune(src[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, 0xEF, 0xBF, 0xBD)
+			i++
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			dst = append(dst, '\\', 'u', '2', '0', '2', encodeHexDigits[r&0xF])
+			i += size
+			start = i
+			continue
+		}
+		dst = append(dst, src[i:i+size]...)
+		i += size
 		start = i
 	}
 	dst = append(dst, src[start:]...)
