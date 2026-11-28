@@ -18,10 +18,6 @@ const (
 	tapeFlagInt     = document.TapeFlagInt     // number is a plain integer: optional minus, then digits only
 )
 
-// tapeFlagObjectKeysHashed marks an Object header whose key entries carry
-// precomputed hashes. It reuses the string-only escaped bit.
-const tapeFlagObjectKeysHashed = document.TapeFlagObjectKeysHashed
-
 // Info word bitfield layout constants.
 const (
 	infoCountBits  = document.InfoCountBits
