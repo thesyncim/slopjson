@@ -1,7 +1,9 @@
 package vibejson
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math/bits"
 )
 
 // Validate returns nil when src is exactly one strict JSON document, allowing
@@ -48,11 +50,128 @@ func ValidNumber(src []byte) bool {
 
 // validNumber reports whether src is exactly one unpadded JSON number.
 func validNumber(src []byte) bool {
-	if len(src) == 0 {
+	n := len(src)
+	if n == 0 {
 		return false
 	}
-	end, ok := scanNumberFast(src, 0)
-	return ok && end == len(src)
+	i := 0
+	if src[0] == '-' {
+		i = 1
+		if i >= n {
+			return false
+		}
+	}
+	c := src[i]
+	if c == '0' {
+		i++
+		if i == n {
+			return true
+		}
+	} else if c >= '1' && c <= '9' {
+		// Fast path for pure integers of 8..16 digits (e.g. int64/uint64).
+		if rem := n - i; rem >= 8 {
+			w0 := binary.LittleEndian.Uint64(src[i:])
+			m0 := nonDigitMask8(w0)
+			if m0 == 0 {
+				if rem <= 16 {
+					m1 := nonDigitMask8(binary.LittleEndian.Uint64(src[n-8:]))
+					if m1 == 0 {
+						return true
+					}
+					i = (n - 8) + bits.TrailingZeros64(m1)>>3
+					goto afterInt
+				}
+				i += 8
+				for n-i >= 8 {
+					if m := nonDigitMask8(binary.LittleEndian.Uint64(src[i:])); m != 0 {
+						i += bits.TrailingZeros64(m) >> 3
+						goto afterInt
+					}
+					i += 8
+				}
+				for i < n && src[i]-'0' <= 9 {
+					i++
+				}
+			} else {
+				i += bits.TrailingZeros64(m0) >> 3
+			}
+		} else {
+			for i++; i < n && src[i]-'0' <= 9; i++ {
+			}
+		}
+	afterInt:
+		if i == n {
+			return true
+		}
+	} else {
+		return false
+	}
+
+	if src[i] == '.' {
+		i++
+		if i >= n || src[i]-'0' > 9 {
+			return false
+		}
+		if rem := n - i; rem >= 8 {
+			w0 := binary.LittleEndian.Uint64(src[i:])
+			m0 := nonDigitMask8(w0)
+			if m0 == 0 {
+				if rem <= 16 {
+					m1 := nonDigitMask8(binary.LittleEndian.Uint64(src[n-8:]))
+					if m1 == 0 {
+						return true
+					}
+					i = (n - 8) + bits.TrailingZeros64(m1)>>3
+					goto afterFrac
+				}
+				i += 8
+				for n-i >= 8 {
+					if m := nonDigitMask8(binary.LittleEndian.Uint64(src[i:])); m != 0 {
+						i += bits.TrailingZeros64(m) >> 3
+						goto afterFrac
+					}
+					i += 8
+				}
+				for i < n && src[i]-'0' <= 9 {
+					i++
+				}
+			} else {
+				i += bits.TrailingZeros64(m0) >> 3
+			}
+		} else {
+			for i++; i < n && src[i]-'0' <= 9; i++ {
+			}
+		}
+	afterFrac:
+		if i == n {
+			return true
+		}
+	}
+
+	if src[i]|0x20 == 'e' {
+		i++
+		if i < n && (src[i] == '+' || src[i] == '-') {
+			i++
+		}
+		if i >= n || src[i]-'0' > 9 {
+			return false
+		}
+		i++
+		for n-i >= 8 {
+			if nonDigitMask8(binary.LittleEndian.Uint64(src[i:])) != 0 {
+				return false
+			}
+			i += 8
+		}
+		for i < n {
+			if src[i]-'0' > 9 {
+				return false
+			}
+			i++
+		}
+		return true
+	}
+	return false
 }
 
 type validator struct {

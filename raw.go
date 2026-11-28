@@ -28,6 +28,13 @@ func (r RawValue) String() string {
 	return string(r.Src)
 }
 
+var jsonWhitespaceTable = [256]bool{
+	' ':  true,
+	'\t': true,
+	'\n': true,
+	'\r': true,
+}
+
 // TrimSpace returns a borrowed RawValue with leading and trailing RFC 8259
 // JSON whitespace (' ', '\t', '\r', '\n') removed. The returned value aliases
 // r.Src and allocates nothing.
@@ -36,13 +43,15 @@ func (r RawValue) String() string {
 // TrimSpace before inspecting [RawValue.Kind] or scalar accessors.
 func (r RawValue) TrimSpace() RawValue {
 	src := r.Src
-	n := len(src)
-	if n == 0 || (src[0] > ' ' && src[n-1] > ' ') {
+	end := len(src)
+	if end == 0 || (src[0] > ' ' && src[end-1] > ' ') {
 		return r
 	}
-	start := skipSpace(src, 0)
-	end := n
-	for end > start && isJSONWhitespace(src[end-1]) {
+	start := 0
+	for start < end && jsonWhitespaceTable[src[start]] {
+		start++
+	}
+	for end > start && jsonWhitespaceTable[src[end-1]] {
 		end--
 	}
 	return RawValue{Src: src[start:end]}

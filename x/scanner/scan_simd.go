@@ -480,6 +480,28 @@ func copyStringPrefixScalar(dst, src []byte) int {
 	return end
 }
 
+// copyShortBytes copies n bytes (0 <= n < 16) without invoking runtime.memmove.
+func copyShortBytes(dst, src []byte, n int) {
+	if n >= 8 {
+		binary.LittleEndian.PutUint64(dst[:8], binary.LittleEndian.Uint64(src[:8]))
+		binary.LittleEndian.PutUint64(dst[n-8:n], binary.LittleEndian.Uint64(src[n-8:n]))
+		return
+	}
+	if n >= 4 {
+		binary.LittleEndian.PutUint32(dst[:4], binary.LittleEndian.Uint32(src[:4]))
+		binary.LittleEndian.PutUint32(dst[n-4:n], binary.LittleEndian.Uint32(src[n-4:n]))
+		return
+	}
+	if n >= 2 {
+		binary.LittleEndian.PutUint16(dst[:2], binary.LittleEndian.Uint16(src[:2]))
+		dst[n-1] = src[n-1]
+		return
+	}
+	if n == 1 {
+		dst[0] = src[0]
+	}
+}
+
 //go:noinline
 func copyStringPrefixSIMD(dst, src []byte) int {
 	n := len(src)
@@ -499,25 +521,51 @@ func copyStringPrefixSIMD(dst, src []byte) int {
 				v1.StoreArray((*[16]uint8)(dst[tail:n]))
 				return n
 			}
-		} else {
-			tail := n - 16
-			mid := n - 32
-			v0 := archsimd.LoadUint8x16Array((*[16]uint8)(src[0:16]))
-			v1 := archsimd.LoadUint8x16Array((*[16]uint8)(src[16:32]))
-			v2 := archsimd.LoadUint8x16Array((*[16]uint8)(src[mid:tail]))
-			v3 := archsimd.LoadUint8x16Array((*[16]uint8)(src[tail:n]))
-			m0 := v0.Equal(quote).Or(v0.Equal(slash)).Or(v0.BitsToInt8().Less(ctrlOrNonASCII))
-			m1 := v1.Equal(quote).Or(v1.Equal(slash)).Or(v1.BitsToInt8().Less(ctrlOrNonASCII))
-			m2 := v2.Equal(quote).Or(v2.Equal(slash)).Or(v2.BitsToInt8().Less(ctrlOrNonASCII))
-			m3 := v3.Equal(quote).Or(v3.Equal(slash)).Or(v3.BitsToInt8().Less(ctrlOrNonASCII))
-			if !maskHasAnyLane(m0.Or(m1).Or(m2).Or(m3)) {
-				v0.StoreArray((*[16]uint8)(dst[0:16]))
-				v1.StoreArray((*[16]uint8)(dst[16:32]))
-				v2.StoreArray((*[16]uint8)(dst[mid:tail]))
-				v3.StoreArray((*[16]uint8)(dst[tail:n]))
-				return n
+			if lane := firstMaskLane(m0); lane >= 0 {
+				copyShortBytes(dst, src, lane)
+				return lane
 			}
+			v0.StoreArray((*[16]uint8)(dst[0:16]))
+			end := tail + firstMaskLane(m1)
+			copyShortBytes(dst[16:], src[16:], end-16)
+			return end
 		}
+		tail := n - 16
+		mid := n - 32
+		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(src[0:16]))
+		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(src[16:32]))
+		v2 := archsimd.LoadUint8x16Array((*[16]uint8)(src[mid:tail]))
+		v3 := archsimd.LoadUint8x16Array((*[16]uint8)(src[tail:n]))
+		m0 := v0.Equal(quote).Or(v0.Equal(slash)).Or(v0.BitsToInt8().Less(ctrlOrNonASCII))
+		m1 := v1.Equal(quote).Or(v1.Equal(slash)).Or(v1.BitsToInt8().Less(ctrlOrNonASCII))
+		m2 := v2.Equal(quote).Or(v2.Equal(slash)).Or(v2.BitsToInt8().Less(ctrlOrNonASCII))
+		m3 := v3.Equal(quote).Or(v3.Equal(slash)).Or(v3.BitsToInt8().Less(ctrlOrNonASCII))
+		if !maskHasAnyLane(m0.Or(m1).Or(m2).Or(m3)) {
+			v0.StoreArray((*[16]uint8)(dst[0:16]))
+			v1.StoreArray((*[16]uint8)(dst[16:32]))
+			v2.StoreArray((*[16]uint8)(dst[mid:tail]))
+			v3.StoreArray((*[16]uint8)(dst[tail:n]))
+			return n
+		}
+		if lane := firstMaskLane(m0); lane >= 0 {
+			copyShortBytes(dst, src, lane)
+			return lane
+		}
+		v0.StoreArray((*[16]uint8)(dst[0:16]))
+		if lane := firstMaskLane(m1); lane >= 0 {
+			copyShortBytes(dst[16:], src[16:], lane)
+			return 16 + lane
+		}
+		v1.StoreArray((*[16]uint8)(dst[16:32]))
+		if lane := firstMaskLane(m2); lane >= 0 {
+			end := mid + lane
+			copyShortBytes(dst[32:], src[32:], end-32)
+			return end
+		}
+		v2.StoreArray((*[16]uint8)(dst[mid:tail]))
+		lane := firstMaskLane(m3)
+		copyShortBytes(dst[tail:], src[tail:], lane)
+		return tail + lane
 	}
 	srem, drem := src, dst
 	i := 0
@@ -534,22 +582,22 @@ func copyStringPrefixSIMD(dst, src []byte) int {
 		m3 := v3.Equal(quote).Or(v3.Equal(slash)).Or(v3.BitsToInt8().Less(ctrlOrNonASCII))
 		if maskHasAnyLane(m0.Or(m1).Or(m2).Or(m3)) {
 			if lane := firstMaskLane(m0); lane >= 0 {
-				copy(db[:lane], sb[:lane])
+				copyShortBytes(db[:], sb[:], lane)
 				return i + lane
 			}
 			v0.StoreArray((*[16]uint8)(db[0:16]))
 			if lane := firstMaskLane(m1); lane >= 0 {
-				copy(db[16:16+lane], sb[16:16+lane])
+				copyShortBytes(db[16:], sb[16:], lane)
 				return i + 16 + lane
 			}
 			v1.StoreArray((*[16]uint8)(db[16:32]))
 			if lane := firstMaskLane(m2); lane >= 0 {
-				copy(db[32:32+lane], sb[32:32+lane])
+				copyShortBytes(db[32:], sb[32:], lane)
 				return i + 32 + lane
 			}
 			v2.StoreArray((*[16]uint8)(db[32:48]))
 			lane := firstMaskLane(m3)
-			copy(db[48:48+lane], sb[48:48+lane])
+			copyShortBytes(db[48:], sb[48:], lane)
 			return i + 48 + lane
 		}
 		v0.StoreArray((*[16]uint8)(db[0:16]))
@@ -565,7 +613,7 @@ func copyStringPrefixSIMD(dst, src []byte) int {
 		m := v.Equal(quote).Or(v.Equal(slash)).Or(v.BitsToInt8().Less(ctrlOrNonASCII))
 		if maskHasAnyLane(m) {
 			lane := firstMaskLane(m)
-			copy(drem[:lane], srem[:lane])
+			copyShortBytes(drem, srem, lane)
 			return i + lane
 		}
 		v.StoreArray((*[16]uint8)(drem))
@@ -635,25 +683,51 @@ func copyHTMLStringPrefixSIMD(dst, src []byte) int {
 				v1.StoreArray((*[16]uint8)(dst[tail:n]))
 				return n
 			}
-		} else {
-			tail := n - 16
-			mid := n - 32
-			v0 := archsimd.LoadUint8x16Array((*[16]uint8)(src[0:16]))
-			v1 := archsimd.LoadUint8x16Array((*[16]uint8)(src[16:32]))
-			v2 := archsimd.LoadUint8x16Array((*[16]uint8)(src[mid:tail]))
-			v3 := archsimd.LoadUint8x16Array((*[16]uint8)(src[tail:n]))
-			m0 := encodedHTMLSpecialMask(v0, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
-			m1 := encodedHTMLSpecialMask(v1, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
-			m2 := encodedHTMLSpecialMask(v2, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
-			m3 := encodedHTMLSpecialMask(v3, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
-			if !maskHasAnyLane(m0.Or(m1).Or(m2).Or(m3)) {
-				v0.StoreArray((*[16]uint8)(dst[0:16]))
-				v1.StoreArray((*[16]uint8)(dst[16:32]))
-				v2.StoreArray((*[16]uint8)(dst[mid:tail]))
-				v3.StoreArray((*[16]uint8)(dst[tail:n]))
-				return n
+			if lane := firstMaskLane(m0); lane >= 0 {
+				copyShortBytes(dst, src, lane)
+				return lane
 			}
+			v0.StoreArray((*[16]uint8)(dst[0:16]))
+			end := tail + firstMaskLane(m1)
+			copyShortBytes(dst[16:], src[16:], end-16)
+			return end
 		}
+		tail := n - 16
+		mid := n - 32
+		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(src[0:16]))
+		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(src[16:32]))
+		v2 := archsimd.LoadUint8x16Array((*[16]uint8)(src[mid:tail]))
+		v3 := archsimd.LoadUint8x16Array((*[16]uint8)(src[tail:n]))
+		m0 := encodedHTMLSpecialMask(v0, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
+		m1 := encodedHTMLSpecialMask(v1, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
+		m2 := encodedHTMLSpecialMask(v2, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
+		m3 := encodedHTMLSpecialMask(v3, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
+		if !maskHasAnyLane(m0.Or(m1).Or(m2).Or(m3)) {
+			v0.StoreArray((*[16]uint8)(dst[0:16]))
+			v1.StoreArray((*[16]uint8)(dst[16:32]))
+			v2.StoreArray((*[16]uint8)(dst[mid:tail]))
+			v3.StoreArray((*[16]uint8)(dst[tail:n]))
+			return n
+		}
+		if lane := firstMaskLane(m0); lane >= 0 {
+			copyShortBytes(dst, src, lane)
+			return lane
+		}
+		v0.StoreArray((*[16]uint8)(dst[0:16]))
+		if lane := firstMaskLane(m1); lane >= 0 {
+			copyShortBytes(dst[16:], src[16:], lane)
+			return 16 + lane
+		}
+		v1.StoreArray((*[16]uint8)(dst[16:32]))
+		if lane := firstMaskLane(m2); lane >= 0 {
+			end := mid + lane
+			copyShortBytes(dst[32:], src[32:], end-32)
+			return end
+		}
+		v2.StoreArray((*[16]uint8)(dst[mid:tail]))
+		lane := firstMaskLane(m3)
+		copyShortBytes(dst[tail:], src[tail:], lane)
+		return tail + lane
 	}
 	srem, drem := src, dst
 	i := 0
@@ -670,22 +744,22 @@ func copyHTMLStringPrefixSIMD(dst, src []byte) int {
 		m3 := encodedHTMLSpecialMask(v3, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
 		if maskHasAnyLane(m0.Or(m1).Or(m2).Or(m3)) {
 			if lane := firstMaskLane(m0); lane >= 0 {
-				copy(db[:lane], sb[:lane])
+				copyShortBytes(db[:], sb[:], lane)
 				return i + lane
 			}
 			v0.StoreArray((*[16]uint8)(db[0:16]))
 			if lane := firstMaskLane(m1); lane >= 0 {
-				copy(db[16:16+lane], sb[16:16+lane])
+				copyShortBytes(db[16:], sb[16:], lane)
 				return i + 16 + lane
 			}
 			v1.StoreArray((*[16]uint8)(db[16:32]))
 			if lane := firstMaskLane(m2); lane >= 0 {
-				copy(db[32:32+lane], sb[32:32+lane])
+				copyShortBytes(db[32:], sb[32:], lane)
 				return i + 32 + lane
 			}
 			v2.StoreArray((*[16]uint8)(db[32:48]))
 			lane := firstMaskLane(m3)
-			copy(db[48:48+lane], sb[48:48+lane])
+			copyShortBytes(db[48:], sb[48:], lane)
 			return i + 48 + lane
 		}
 		v0.StoreArray((*[16]uint8)(db[0:16]))
@@ -701,7 +775,7 @@ func copyHTMLStringPrefixSIMD(dst, src []byte) int {
 		m := encodedHTMLSpecialMask(v, slash, gt, amp, bit2, bit4, ctrlOrNonASCII)
 		if maskHasAnyLane(m) {
 			lane := firstMaskLane(m)
-			copy(drem[:lane], srem[:lane])
+			copyShortBytes(drem, srem, lane)
 			return i + lane
 		}
 		v.StoreArray((*[16]uint8)(drem))
