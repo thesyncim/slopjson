@@ -118,6 +118,32 @@ func appendShortCleanJSONBytes(dst, src []byte, escapeHTML bool) ([]byte, bool) 
 // src/encoding/json/encode.go appendString; BSD-3-Clause, see LICENSE-GO.
 // SIMD prefix scanning, fused copies, and buffer integration are local changes.
 //
+// AppendString appends s as a quoted JSON string to dst, escaping quotes,
+// backslashes, ASCII control bytes (< 0x20), U+2028, and U+2029, and replacing
+// invalid UTF-8 with U+FFFD. HTML characters ('<', '>', '&') are preserved
+// verbatim; use [AppendStringHTML] for encoding/json's HTML-escaped form.
+//
+// The returned slice is caller-owned and reuses dst's capacity when sufficient.
+func AppendString(dst []byte, s string) []byte {
+	return appendEncodedJSONString(dst, s, false)
+}
+
+// AppendStringHTML appends s as a quoted JSON string to dst with the same
+// escaping as [Marshal] and encoding/json (including '<', '>', and '&' as
+// \u003c, \u003e, and \u0026).
+//
+// The returned slice is caller-owned and reuses dst's capacity when sufficient.
+func AppendStringHTML(dst []byte, s string) []byte {
+	return appendEncodedJSONString(dst, s, true)
+}
+
+// AppendStringBytes appends src as a quoted JSON string to dst without
+// converting src to a Go string, using the same escaping rules as
+// [AppendString]. The writable capacity of dst must not overlap src.
+func AppendStringBytes(dst, src []byte) []byte {
+	return appendEncodedJSONBytes(dst, src, false)
+}
+
 // appendEncodedJSONString appends s as a quoted JSON string with
 // encoding/json's spelling: control bytes, quotes, and backslashes are
 // escaped, invalid UTF-8 uses the active encoding/json release's spelling,

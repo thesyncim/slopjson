@@ -39,10 +39,20 @@ func Valid(src []byte) bool {
 	return validFast(src)
 }
 
+// ValidNumber reports whether src is exactly one RFC 8259 JSON number with no
+// surrounding whitespace. It neither modifies nor retains src and is safe for
+// concurrent calls.
+func ValidNumber(src []byte) bool {
+	return validNumber(src)
+}
+
 // validNumber reports whether src is exactly one unpadded JSON number.
 func validNumber(src []byte) bool {
-	end, msg := scanNumber(src, 0)
-	return msg == "" && end == len(src)
+	if len(src) == 0 {
+		return false
+	}
+	end, ok := scanNumberFast(src, 0)
+	return ok && end == len(src)
 }
 
 type validator struct {

@@ -28,7 +28,29 @@ func (r RawValue) String() string {
 	return string(r.Src)
 }
 
-// Kind returns the top-level kind of the raw JSON value.
+// TrimSpace returns a borrowed RawValue with leading and trailing RFC 8259
+// JSON whitespace (' ', '\t', '\r', '\n') removed. The returned value aliases
+// r.Src and allocates nothing.
+//
+// Callers constructing a RawValue from untrimmed JSON input should call
+// TrimSpace before inspecting [RawValue.Kind] or scalar accessors.
+func (r RawValue) TrimSpace() RawValue {
+	src := r.Src
+	n := len(src)
+	if n == 0 || (src[0] > ' ' && src[n-1] > ' ') {
+		return r
+	}
+	start := skipSpace(src, 0)
+	end := n
+	for end > start && isJSONWhitespace(src[end-1]) {
+		end--
+	}
+	return RawValue{Src: src[start:end]}
+}
+
+// Kind returns the top-level kind of a trimmed raw JSON value by inspecting
+// its leading byte. Call [RawValue.TrimSpace] first when r may contain leading
+// JSON whitespace.
 func (r RawValue) Kind() document.Kind {
 	if len(r.Src) == 0 {
 		return document.Invalid
