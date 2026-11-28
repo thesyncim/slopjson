@@ -281,18 +281,20 @@ func appendEncodedJSONBytesTailNoHTML(dst, src []byte, first int, copiedPrefix b
 	if src[first] >= 0x80 && n-first >= 32 && validUTF8NoLineSeparatorFast(src[first:]) {
 		return appendEncodedJSONBytesCleanUTF8(dst, src, first, false)
 	}
-	if avail, rem := cap(dst)-len(dst), n-first; avail >= rem+1 && avail < rem*6+8 {
-		return appendEncodedJSONBytesExact(dst, src, first, false)
-	}
 	i := first
 	for i < n {
 		chunkEnd := n
-		if rem := n - i; cap(dst)-len(dst) < rem*6+8 {
-			if rem > 128 {
-				chunkEnd = i + 128
-				rem = 128
+		rem := n - i
+		chunkRem := rem
+		if chunkRem > 128 {
+			chunkEnd = i + 128
+			chunkRem = 128
+		}
+		if avail := cap(dst) - len(dst); avail < chunkRem*6+8 {
+			if avail >= rem+1 {
+				return appendEncodedJSONBytesExact(dst, src, i, false)
 			}
-			dst = slices.Grow(dst, rem*6+16)
+			dst = slices.Grow(dst, chunkRem*6+16)
 		}
 		pos := len(dst)
 		out := dst[:cap(dst)]
@@ -437,18 +439,20 @@ func appendEncodedJSONBytesTailHTML(dst, src []byte, first int, copiedPrefix boo
 	if src[first] >= 0x80 && n-first >= 32 && validUTF8NoLineSeparatorFast(src[first:]) {
 		return appendEncodedJSONBytesCleanUTF8(dst, src, first, true)
 	}
-	if avail, rem := cap(dst)-len(dst), n-first; avail >= rem+1 && avail < rem*6+8 {
-		return appendEncodedJSONBytesExact(dst, src, first, true)
-	}
 	i := first
 	for i < n {
 		chunkEnd := n
-		if rem := n - i; cap(dst)-len(dst) < rem*6+8 {
-			if rem > 128 {
-				chunkEnd = i + 128
-				rem = 128
+		rem := n - i
+		chunkRem := rem
+		if chunkRem > 128 {
+			chunkEnd = i + 128
+			chunkRem = 128
+		}
+		if avail := cap(dst) - len(dst); avail < chunkRem*6+8 {
+			if avail >= rem+1 {
+				return appendEncodedJSONBytesExact(dst, src, i, true)
 			}
-			dst = slices.Grow(dst, rem*6+16)
+			dst = slices.Grow(dst, chunkRem*6+16)
 		}
 		pos := len(dst)
 		out := dst[:cap(dst)]
@@ -616,7 +620,9 @@ func appendEncodedJSONBytesExact(dst, src []byte, first int, escapeHTML bool) []
 		if i >= len(src) {
 			break
 		}
-		dst = append(dst, src[start:i]...)
+		if i > start {
+			dst = append(dst, src[start:i]...)
+		}
 		c := src[i]
 		if c < 0x80 {
 			ew := jsonEscapeWordHTML[c]

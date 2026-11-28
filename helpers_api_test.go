@@ -208,8 +208,11 @@ func TestAppendStringExactCapacityZeroAlloc(t *testing.T) {
 		{"control_chars", "a\x00b\x01c\x1fd\te\nf\rg\bh\fi"},
 		{"html_chars", `<script>&"hello"</script>`},
 		{"utf8_and_line_sep", "café 😀 \u2028\u2029 \"end\""},
+		{"clean_non_ascii_short", "café 😀"},
 		{"invalid_utf8", "bad\xffutf8\"quote\"\xfe"},
 		{"long_escaped_over_128", strings.Repeat("prefix_", 25) + `"quoted"` + "\x01<tag>&" + strings.Repeat("_suffix", 25)},
+		{"long_dense_escaped_2kb", strings.Repeat("a\"b\\c\n<d>&", 200)},
+		{"chunk_boundary_multibyte_utf8", "\"" + strings.Repeat("x", 126) + "😀" + strings.Repeat("y\"z", 300)},
 	}
 
 	for _, tc := range cases {
@@ -317,6 +320,30 @@ func BenchmarkAppendString(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			dst = vibejson.AppendStringHTML(dst[:0], escaped)
+		}
+	})
+	exactEscapedCap := len(vibejson.AppendString(nil, escaped))
+	exactEscapedBuf := make([]byte, 0, exactEscapedCap)
+	b.Run("EscapedExactCap", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			exactEscapedBuf = vibejson.AppendString(exactEscapedBuf[:0], escaped)
+		}
+	})
+	longEscaped := strings.Repeat(`hello "world" \n <tag>&`, 90)
+	longEscapedCap := len(vibejson.AppendString(nil, longEscaped))
+	longEscapedBuf := make([]byte, 0, longEscapedCap)
+	b.Run("LongEscaped2KBExactCap", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			longEscapedBuf = vibejson.AppendString(longEscapedBuf[:0], longEscaped)
+		}
+	})
+	pooledBuf := make([]byte, 0, 4096)
+	b.Run("LongEscaped2KBPooled4KB", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			pooledBuf = vibejson.AppendString(pooledBuf[:0], longEscaped)
 		}
 	})
 }
