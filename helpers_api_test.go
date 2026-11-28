@@ -198,6 +198,78 @@ func TestHelpersZeroAlloc(t *testing.T) {
 	}
 }
 
+func TestAppendStringExactCapacityZeroAlloc(t *testing.T) {
+	cases := []struct {
+		name string
+		s    string
+	}{
+		{"quotes_and_slashes", `hello "world" \ path`},
+		{"short_escaped_key", `a"b`},
+		{"control_chars", "a\x00b\x01c\x1fd\te\nf\rg\bh\fi"},
+		{"html_chars", `<script>&"hello"</script>`},
+		{"utf8_and_line_sep", "café 😀 \u2028\u2029 \"end\""},
+		{"clean_non_ascii_short", "café 😀"},
+		{"invalid_utf8", "bad\xffutf8\"quote\"\xfe"},
+		{"long_escaped_over_128", strings.Repeat("prefix_", 25) + `"quoted"` + "\x01<tag>&" + strings.Repeat("_suffix", 25)},
+		{"long_dense_escaped_2kb", strings.Repeat("a\"b\\c\n<d>&", 200)},
+		{"chunk_boundary_multibyte_utf8", "\"" + strings.Repeat("x", 126) + "😀" + strings.Repeat("y\"z", 300)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantNoHTML := vibejson.AppendString(nil, tc.s)
+			wantHTML := vibejson.AppendStringHTML(nil, tc.s)
+
+			// Verify exact-capacity pre-allocation produces 0 allocations and
+			// byte-identical output for AppendString (NoHTML).
+			bufNoHTML := make([]byte, 0, len(wantNoHTML))
+			if allocs := testing.AllocsPerRun(100, func() {
+				out := vibejson.AppendString(bufNoHTML[:0], tc.s)
+				if !bytes.Equal(out, wantNoHTML) {
+					t.Fatalf("AppendString exact-cap mismatch: got %s, want %s", out, wantNoHTML)
+				}
+			}); allocs != 0 {
+				t.Fatalf("AppendString(cap=%d) allocated %.2f times, want 0", len(wantNoHTML), allocs)
+			}
+
+			// Same for AppendStringBytes.
+			raw := []byte(tc.s)
+			if allocs := testing.AllocsPerRun(100, func() {
+				out := vibejson.AppendStringBytes(bufNoHTML[:0], raw)
+				if !bytes.Equal(out, wantNoHTML) {
+					t.Fatalf("AppendStringBytes exact-cap mismatch: got %s, want %s", out, wantNoHTML)
+				}
+			}); allocs != 0 {
+				t.Fatalf("AppendStringBytes(cap=%d) allocated %.2f times, want 0", len(wantNoHTML), allocs)
+			}
+
+			// Same for AppendStringHTML.
+			bufHTML := make([]byte, 0, len(wantHTML))
+			if allocs := testing.AllocsPerRun(100, func() {
+				out := vibejson.AppendStringHTML(bufHTML[:0], tc.s)
+				if !bytes.Equal(out, wantHTML) {
+					t.Fatalf("AppendStringHTML exact-cap mismatch: got %s, want %s", out, wantHTML)
+				}
+			}); allocs != 0 {
+				t.Fatalf("AppendStringHTML(cap=%d) allocated %.2f times, want 0", len(wantHTML), allocs)
+			}
+
+			// Verify exact-capacity with non-empty prefix.
+			const prefix = `{"key":`
+			prefixedNoHTML := make([]byte, 0, len(prefix)+len(wantNoHTML))
+			if allocs := testing.AllocsPerRun(100, func() {
+				out := append(prefixedNoHTML[:0], prefix...)
+				out = vibejson.AppendString(out, tc.s)
+				if len(out) != len(prefix)+len(wantNoHTML) || !bytes.Equal(out[len(prefix):], wantNoHTML) {
+					t.Fatalf("prefixed AppendString mismatch: got %s", out)
+				}
+			}); allocs != 0 {
+				t.Fatalf("prefixed AppendString allocated %.2f times, want 0", allocs)
+			}
+		})
+	}
+}
+
 func BenchmarkRawValueTrimSpace(b *testing.B) {
 	trimmed := vibejson.RawValue{Src: []byte(`{"id":42,"name":"alice"}`)}
 	padded := vibejson.RawValue{Src: []byte("   \n\t{\"id\":42,\"name\":\"alice\"}\t\n  ")}
@@ -248,6 +320,30 @@ func BenchmarkAppendString(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			dst = vibejson.AppendStringHTML(dst[:0], escaped)
+		}
+	})
+	exactEscapedCap := len(vibejson.AppendString(nil, escaped))
+	exactEscapedBuf := make([]byte, 0, exactEscapedCap)
+	b.Run("EscapedExactCap", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			exactEscapedBuf = vibejson.AppendString(exactEscapedBuf[:0], escaped)
+		}
+	})
+	longEscaped := strings.Repeat(`hello "world" \n <tag>&`, 90)
+	longEscapedCap := len(vibejson.AppendString(nil, longEscaped))
+	longEscapedBuf := make([]byte, 0, longEscapedCap)
+	b.Run("LongEscaped2KBExactCap", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			longEscapedBuf = vibejson.AppendString(longEscapedBuf[:0], longEscaped)
+		}
+	})
+	pooledBuf := make([]byte, 0, 4096)
+	b.Run("LongEscaped2KBPooled4KB", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			pooledBuf = vibejson.AppendString(pooledBuf[:0], longEscaped)
 		}
 	})
 }
