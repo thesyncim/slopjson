@@ -3,6 +3,7 @@ package vibejson
 import (
 	"encoding/base64"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unsafe"
@@ -19,10 +20,6 @@ import (
 func (plan Encoder[T]) encodeTypedSource(e *encodeState, src *T) error {
 	node := plan.root
 	return e.encodeKind(node, unsafe.Pointer(src), node.encKind)
-}
-
-func (e *encodeState) encode(node *typedNode, src unsafe.Pointer) error {
-	return e.encodeKind(node, src, node.encKind)
 }
 
 func (e *encodeState) encodeKind(node *typedNode, src unsafe.Pointer, kind typedKind) error {
@@ -73,20 +70,39 @@ func (e *encodeState) encodeKind(node *typedNode, src unsafe.Pointer, kind typed
 	case typedMap:
 		return e.encodeMap(node, src)
 	case typedAny:
-		return e.encodeAny(src)
+		return e.encodeAnyValue(*(*any)(src), false)
 	case typedMarshalerJSON, typedMarshalerText:
 		return e.encodeMarshalerKind(node, src, kind)
 	case typedMarshalerSimd:
-		return e.encodeMarshaler(node, src)
+		if e.nonAddr && node.encNonAddrKind != typedMarshalerSimd {
+			return e.encodeKind(node, src, node.encNonAddrKind)
+		}
+		return e.encodeViaSimdHook(node, src)
 	case typedTime:
-		return e.encodeTime(src)
-	case typedIface:
+		return e.encodeTime(*(*time.Time)(src))
+	case typedIface, typedIfaceInline:
 		value := reflect.NewAt(node.typ, src).Elem()
 		if value.IsNil() {
 			e.dst = append(e.dst, "null"...)
 			return nil
 		}
-		return e.encodeDynamicValue(value.Elem(), &dynamicEncodeNodes)
+		concrete := value.Elem()
+		if concrete.Kind() == reflect.Pointer && concrete.IsNil() {
+			if node.typ.Implements(jsonMarshalerReflectType) {
+				return e.encodeMarshalerKind(node, src, typedMarshalerJSON)
+			}
+			if node.typ.Implements(textMarshalerReflectType) {
+				return e.encodeMarshalerKind(node, src, typedMarshalerText)
+			}
+			e.dst = append(e.dst, "null"...)
+			return nil
+		}
+		if kind == typedIfaceInline {
+			return e.encodeDynamicValue(concrete, &dynamicEncodeInlineNodes)
+		}
+		return e.encodeDynamicValue(concrete, &dynamicEncodeNodes)
+	case typedAnyInline:
+		return e.encodeAnyValue(*(*any)(src), true)
 	case typedBytes:
 		value := reflect.NewAt(node.typ, src).Elem()
 		if value.IsNil() {
@@ -94,9 +110,13 @@ func (e *encodeState) encodeKind(node *typedNode, src unsafe.Pointer, kind typed
 			return nil
 		}
 		raw := value.Bytes()
-		e.dst = append(e.dst, '"')
-		e.dst = base64.StdEncoding.AppendEncode(e.dst, raw)
-		e.dst = append(e.dst, '"')
+		n := base64.StdEncoding.EncodedLen(len(raw))
+		start := len(e.dst)
+		e.dst = slices.Grow(e.dst, n+2)
+		e.dst = e.dst[:start+n+2]
+		e.dst[start] = '"'
+		base64.StdEncoding.Encode(e.dst[start+1:start+1+n], raw)
+		e.dst[start+1+n] = '"'
 		return nil
 	case typedPointer:
 		pointer := *(*unsafe.Pointer)(src)
@@ -114,39 +134,23 @@ func (e *encodeState) encodeKind(node *typedNode, src unsafe.Pointer, kind typed
 		e.ptrRun = run + 1
 		if e.nonAddr {
 			e.nonAddr = false
-			err := e.encode(node.elem, pointer)
+			err := e.encodeKind(node.elem, pointer, node.elem.encKind)
 			e.nonAddr = true
 			e.ptrRun = run
 			return err
 		}
-		err := e.encode(node.elem, pointer)
+		err := e.encodeKind(node.elem, pointer, node.elem.encKind)
 		e.ptrRun = run
 		return err
 	default:
-		return e.encodeInlineKind(node, src, kind)
+		return &EncodeError{Reason: "invalid compiled operation"}
 	}
 	return nil
 }
 
-func (e *encodeState) encodeInlineKind(node *typedNode, src unsafe.Pointer, kind typedKind) error {
-	switch kind {
-	case typedAnyInline:
-		return e.encodeAnyInline(src)
-	case typedIfaceInline:
-		value := reflect.NewAt(node.typ, src).Elem()
-		if value.IsNil() {
-			e.dst = append(e.dst, "null"...)
-			return nil
-		}
-		return e.encodeDynamicValue(value.Elem(), &dynamicEncodeInlineNodes)
-	default:
-		return &EncodeError{Reason: "invalid compiled operation"}
-	}
-}
-
-func (e *encodeState) encodeTime(src unsafe.Pointer) error {
+func (e *encodeState) encodeTime(t time.Time) error {
 	var err error
-	e.dst, err = simdkernels.AppendTimeCached(e.dst, *(*time.Time)(src), &e.timeCache)
+	e.dst, err = simdkernels.AppendTimeCached(e.dst, t, &e.timeCache)
 	if err != nil {
 		return &EncodeError{Reason: "MarshalJSON: Time.MarshalJSON: " + strings.TrimPrefix(err.Error(), "Time.AppendText: ")}
 	}

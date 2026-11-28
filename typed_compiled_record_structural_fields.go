@@ -3,6 +3,7 @@ package vibejson
 import (
 	"encoding/binary"
 	"math/bits"
+	"reflect"
 	"strings"
 	"unsafe"
 
@@ -11,28 +12,27 @@ import (
 
 func (cursor *decoderCursor) matchObjectFieldExpected(first bool, expected *typedField) bool {
 	src := cursor.src
-	i := cursor.i
-	n := len(src)
+	i := uint(cursor.i)
+	n := uint(len(src))
 	if i < n && src[i] <= ' ' {
-		i = skipSpaceIndent(src, i)
+		i = uint(skipSpaceIndent(src, int(i)))
 	}
 	if i >= n || expected.keyMask == 0 {
 		return false
 	}
-	base := sliceBase(src)
 	if first {
-		if fastByteAt(base, i) != '"' {
+		if src[i] != '"' {
 			return false
 		}
 	} else {
-		if fastByteAt(base, i) != ',' {
+		if src[i] != ',' {
 			return false
 		}
 		i++
 		if i < n && src[i] <= ' ' {
-			i = skipSpaceIndent(src, i)
+			i = uint(skipSpaceIndent(src, int(i)))
 		}
-		if i >= n || fastByteAt(base, i) != '"' {
+		if i >= n || src[i] != '"' {
 			return false
 		}
 	}
@@ -41,34 +41,36 @@ func (cursor *decoderCursor) matchObjectFieldExpected(first bool, expected *type
 	if keyStart+8 > n {
 		return false
 	}
-	word := loadUint64LE(unsafe.Add(base, keyStart))
+	word := binary.LittleEndian.Uint64(src[keyStart:])
 	if (word^expected.key)&expected.keyMask != 0 {
 		return false
 	}
-	keyEnd := keyStart + int(expected.keyLen)
+	keyEnd := keyStart + uint(expected.keyLen)
 	if expected.keyLen <= 6 {
-		cursor.i = keyEnd + 2
-		if i := keyEnd + 2; i < n && fastByteAt(base, i) <= ' ' {
+		next := keyEnd + 2
+		cursor.i = int(next)
+		if next < n && src[next] <= ' ' {
 			// The pretty-printed colon gap is exactly one space; consume it
 			// without a call and leave wider or structural gaps to skipSpace.
-			if fastByteAt(base, i) == ' ' && i+1 < n && fastByteAt(base, i+1) > ' ' {
-				cursor.i = i + 1
+			if src[next] == ' ' && next+1 < n && src[next+1] > ' ' {
+				cursor.i = int(next + 1)
 			} else {
 				cursor.skipSpace()
 			}
 		}
 		return true
 	}
-	if keyEnd+2 > n || loadUint16LE(unsafe.Add(base, keyEnd)) != quoteColonLE {
+	if keyEnd+2 > n || binary.LittleEndian.Uint16(src[keyEnd:]) != quoteColonLE {
 		return false
 	}
-	if expected.keyLen > 7 && !matchStringAt(src, keyStart+8, expected.name[8:]) {
+	if expected.keyLen > 7 && !matchStringAt(src, int(keyStart+8), expected.name[8:]) {
 		return false
 	}
-	cursor.i = keyEnd + 2
-	if i := keyEnd + 2; i < n && fastByteAt(base, i) <= ' ' {
-		if fastByteAt(base, i) == ' ' && i+1 < n && fastByteAt(base, i+1) > ' ' {
-			cursor.i = i + 1
+	next := keyEnd + 2
+	cursor.i = int(next)
+	if next < n && src[next] <= ' ' {
+		if src[next] == ' ' && next+1 < n && src[next+1] > ' ' {
+			cursor.i = int(next + 1)
 		} else {
 			cursor.skipSpace()
 		}
@@ -148,7 +150,9 @@ func (cursor *decoderCursor) nextObjectFieldExpectedSlow(first bool, expected *t
 			matchedName := expected.keyLen <= 7
 			if !matchedName && keyEnd+1 < len(cursor.src) && cursor.src[keyEnd] == '"' {
 				matchedName = !foldedHead && matchStringAt(cursor.src, keyStart+8, expected.name[8:])
-				if !matchedName && cursor.flags&decoderCaseSensitive == 0 {
+				// Clearing fold bits for colliding names must also disable
+				// tail folding when their first eight bytes match exactly.
+				if !matchedName && expected.keyFold != 0 && cursor.flags&decoderCaseSensitive == 0 {
 					actual := byteview.String(cursor.src[keyStart:keyEnd])
 					matchedName = strings.EqualFold(actual, expected.name)
 				}
@@ -210,7 +214,9 @@ func (cursor *decoderCursor) resetMissingTypedFields(node *typedNode, dst unsafe
 		cursor.clearTypedReplaceReferences(field.node, fieldDst)
 		resetTyped(field.node, fieldDst)
 	}
-	for i := range node.hopResets {
+	// Release inner prefixes before clearing an outer pointer makes their
+	// owner slots unreachable to the remaining resets.
+	for i := len(node.hopResets) - 1; i >= 0; i-- {
 		reset := &node.hopResets[i]
 		if seen&reset.seen != 0 {
 			continue
@@ -223,10 +229,20 @@ func (cursor *decoderCursor) resetMissingTypedFields(node *typedNode, dst unsafe
 				continue
 			}
 		}
-		*(*unsafe.Pointer)(unsafe.Add(target, hops[reset.depth-1].offset)) = nil
+		slot := unsafe.Add(target, hops[reset.depth-1].offset)
+		if cursor.state != nil && cursor.state.operation != nil &&
+			cursor.state.operation.replace != nil {
+			cursor.clearReplaceOwnerScope(slot)
+		}
+		*(*unsafe.Pointer)(slot) = nil
 	}
-	if missing&typedSeenInlineMap != 0 {
-		cursor.resetMissingInlineMap(node, dst, false)
+	if missing&typedSeenInlineMap != 0 && node.inlineMap != nil {
+		mapDst := unsafe.Add(dst, node.inlineMap.offset)
+		if cursor.state != nil && cursor.state.operation != nil &&
+			cursor.state.operation.replace != nil {
+			cursor.clearReplaceOwnerScope(mapDst)
+		}
+		reflect.NewAt(node.inlineMap.mapType, mapDst).Elem().SetZero()
 	}
 }
 
@@ -251,7 +267,7 @@ func (cursor *decoderCursor) resetMissingTypedFieldsWide(node *typedNode, dst un
 		cursor.clearTypedReplaceReferences(field.node, fieldDst)
 		resetTyped(field.node, fieldDst)
 	}
-	for i := range node.hopResets {
+	for i := len(node.hopResets) - 1; i >= 0; i-- {
 		reset := &node.hopResets[i]
 		hops := node.fieldHops[reset.path]
 		present := false
@@ -275,7 +291,12 @@ func (cursor *decoderCursor) resetMissingTypedFieldsWide(node *typedNode, dst un
 				continue
 			}
 		}
-		*(*unsafe.Pointer)(unsafe.Add(target, hops[reset.depth-1].offset)) = nil
+		slot := unsafe.Add(target, hops[reset.depth-1].offset)
+		if cursor.state != nil && cursor.state.operation != nil &&
+			cursor.state.operation.replace != nil {
+			cursor.clearReplaceOwnerScope(slot)
+		}
+		*(*unsafe.Pointer)(slot) = nil
 	}
 }
 

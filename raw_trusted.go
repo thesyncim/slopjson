@@ -3,6 +3,7 @@ package vibejson
 import (
 	"math/bits"
 
+	"github.com/thesyncim/vibejson/document"
 	simdkernels "github.com/thesyncim/vibejson/x/kernels"
 )
 
@@ -29,14 +30,14 @@ func (p CompiledPointer) ScanFirstRawTrusted(src []byte) (RawValue, bool, error)
 // ScanFirstRawTrustedOptions is ScanFirstRawTrusted with parser options.
 func (p CompiledPointer) ScanFirstRawTrustedOptions(src []byte, opts Options) (RawValue, bool, error) {
 	s := trustedSeeker{src: src, maxDepth: maxDepthOrDefault(opts.MaxDepth)}
-	s.i = SkipSpace(src, 0)
+	s.i = skipSpace(src, 0)
 	return s.find(0, 0, p)
 }
 
 // GetRawTrusted resolves p with last-duplicate semantics on validated input.
 func (p CompiledPointer) GetRawTrusted(src []byte) (RawValue, bool, error) {
 	s := trustedSeeker{src: src, maxDepth: DefaultMaxDepth, lastWins: true}
-	s.i = SkipSpace(src, 0)
+	s.i = skipSpace(src, 0)
 	return s.find(0, 0, p)
 }
 
@@ -94,11 +95,16 @@ func (s *trustedSeeker) findArray(depth, tokenIndex int, pointer CompiledPointer
 	}
 	index, indexOK, err := pointer.Tokens[tokenIndex].arrayIndex()
 	if err != nil {
+		if s.lastWins {
+			if skipErr := s.skipValue(depth - 1); skipErr != nil {
+				return RawValue{}, false, skipErr
+			}
+		}
 		return RawValue{}, false, err
 	}
 
 	s.i++
-	s.i = SkipSpace(s.src, s.i)
+	s.i = skipSpace(s.src, s.i)
 	if s.i < len(s.src) && s.src[s.i] == ']' {
 		s.i++
 		return RawValue{}, false, nil
@@ -106,11 +112,18 @@ func (s *trustedSeeker) findArray(depth, tokenIndex int, pointer CompiledPointer
 
 	var selected RawValue
 	var selectedOK bool
+	var pointerErr error
 	for elem := 0; ; elem++ {
-		s.i = SkipSpace(s.src, s.i)
+		s.i = skipSpace(s.src, s.i)
 		if indexOK && elem == index {
 			raw, ok, err := s.find(depth, tokenIndex+1, pointer)
-			if err != nil || s.done {
+			if err != nil {
+				if _, isPointerError := err.(*document.PointerError); !isPointerError || !s.lastWins {
+					return RawValue{}, false, err
+				}
+				pointerErr = err
+			}
+			if s.done {
 				return raw, ok, err
 			}
 			if s.lastWins {
@@ -120,10 +133,10 @@ func (s *trustedSeeker) findArray(depth, tokenIndex int, pointer CompiledPointer
 		} else if err := s.skipValue(depth); err != nil {
 			return RawValue{}, false, err
 		}
-		s.i = SkipSpace(s.src, s.i)
+		s.i = skipSpace(s.src, s.i)
 		if s.i >= len(s.src) {
 			if s.lastWins {
-				return selected, selectedOK, nil
+				return selected, selectedOK, pointerErr
 			}
 			return RawValue{}, false, nil
 		}
@@ -133,7 +146,7 @@ func (s *trustedSeeker) findArray(depth, tokenIndex int, pointer CompiledPointer
 		case ']':
 			s.i++
 			if s.lastWins {
-				return selected, selectedOK, nil
+				return selected, selectedOK, pointerErr
 			}
 			return RawValue{}, false, nil
 		default:
@@ -151,18 +164,19 @@ func (s *trustedSeeker) findObject(depth, tokenIndex int, pointer CompiledPointe
 	s.i++
 	var last RawValue
 	var lastOK bool
+	var pointerErr error
 	for {
-		s.i = SkipSpace(s.src, s.i)
+		s.i = skipSpace(s.src, s.i)
 		if s.i >= len(s.src) {
 			if s.lastWins {
-				return last, lastOK, nil
+				return last, lastOK, pointerErr
 			}
 			return RawValue{}, false, nil
 		}
 		if s.src[s.i] == '}' {
 			s.i++
 			if s.lastWins {
-				return last, lastOK, nil
+				return last, lastOK, pointerErr
 			}
 			return RawValue{}, false, nil
 		}
@@ -171,19 +185,22 @@ func (s *trustedSeeker) findObject(depth, tokenIndex int, pointer CompiledPointe
 		}
 		keyStart, keyEnd, escaped := s.scanKey()
 		matched := s.trustedKeyMatches(token, keyStart, keyEnd, escaped)
-		s.i = SkipSpace(s.src, s.i)
+		s.i = skipSpace(s.src, s.i)
 		if s.i >= len(s.src) || s.src[s.i] != ':' {
 			return RawValue{}, false, nil
 		}
 		s.i++
-		s.i = SkipSpace(s.src, s.i)
+		s.i = skipSpace(s.src, s.i)
 		if matched {
 			raw, ok, err := s.find(depth, tokenIndex+1, pointer)
 			if err != nil {
-				return RawValue{}, false, err
+				if _, isPointerError := err.(*document.PointerError); !isPointerError || !s.lastWins {
+					return RawValue{}, false, err
+				}
 			}
 			if s.lastWins {
 				last, lastOK = raw, ok
+				pointerErr = err
 			} else if s.done {
 				return raw, ok, err
 			}
@@ -191,10 +208,10 @@ func (s *trustedSeeker) findObject(depth, tokenIndex int, pointer CompiledPointe
 		} else if err := s.skipValue(depth); err != nil {
 			return RawValue{}, false, err
 		}
-		s.i = SkipSpace(s.src, s.i)
+		s.i = skipSpace(s.src, s.i)
 		if s.i >= len(s.src) {
 			if s.lastWins {
-				return last, lastOK, nil
+				return last, lastOK, pointerErr
 			}
 			return RawValue{}, false, nil
 		}
@@ -204,7 +221,7 @@ func (s *trustedSeeker) findObject(depth, tokenIndex int, pointer CompiledPointe
 		case '}':
 			s.i++
 			if s.lastWins {
-				return last, lastOK, nil
+				return last, lastOK, pointerErr
 			}
 			return RawValue{}, false, nil
 		default:
@@ -243,7 +260,7 @@ func (s *trustedSeeker) scanKey() (start, end int, escaped bool) {
 // trustedKeyMatches compares a scanned key with token.
 func (s *trustedSeeker) trustedKeyMatches(token string, keyStart, keyEnd int, escaped bool) bool {
 	if !escaped {
-		return BytesEqualString(s.src[keyStart:keyEnd], token)
+		return bytesEqualString(s.src[keyStart:keyEnd], token)
 	}
 	p := parser{src: s.src, i: keyStart - 1, maxDepth: s.maxDepth, zeroCopy: true}
 	key, err := p.parseString()

@@ -26,7 +26,7 @@ func (v Node) Fields() FieldCursor {
 	if !ok || count == 0 {
 		return FieldCursor{}
 	}
-	first := EntryAt(v.Entry, 1)
+	first := entryAt(v.Entry, 1)
 	// Flat objects use a fixed two-entry stride.
 	var step uint32
 	if v.Entry.Next == 2*uint32(count)+1 {
@@ -45,13 +45,12 @@ func (v Node) Fields() FieldCursor {
 // ValueFieldCursor is the Value-level counterpart of FieldCursor.
 type ValueFieldCursor struct {
 	cursor FieldCursor
-	root   *valueRoot
 }
 
 // Fields returns a ValueFieldCursor over v's object members. A non-object or
 // empty object returns a cursor that resolves nothing.
 func (v Value) Fields() ValueFieldCursor {
-	return ValueFieldCursor{cursor: v.node.Fields(), root: v.root}
+	return ValueFieldCursor{cursor: v.node.Fields()}
 }
 
 // Find applies the [FieldCursor.Find] contract and returns a Value sharing the
@@ -61,16 +60,16 @@ func (c *ValueFieldCursor) Find(key string) (Value, bool) {
 	if !ok {
 		return Value{}, false
 	}
-	return Value{node: node, root: c.root}, true
+	return Value{node: node}, true
 }
 
 // nextKeyEntry returns the next key entry.
 func (c *FieldCursor) nextKeyEntry(keyEntry *IndexEntry) *IndexEntry {
 	if c.step != 0 {
-		return EntryAt(keyEntry, uintptr(c.step))
+		return entryAt(keyEntry, uintptr(c.step))
 	}
-	valueEntry := EntryAt(keyEntry, 1)
-	return EntryAt(valueEntry, uintptr(valueEntry.Next))
+	valueEntry := entryAt(keyEntry, 1)
+	return entryAt(valueEntry, uintptr(valueEntry.Next))
 }
 
 // findEntryQuery scans at most one full turn and advances after a hit.
@@ -83,7 +82,7 @@ func (c *FieldCursor) findEntryQuery(key string, queryHash uint32) *IndexEntry {
 	index := c.index
 	for scanned := uint32(0); scanned < c.count; scanned++ {
 		flags := keyEntry.Flags()
-		candidate := flags&TapeFlagEscaped != 0
+		candidate := flags&tapeFlagEscaped != 0
 		if !candidate {
 			if c.hashed {
 				candidate = keyEntry.Next == queryHash
@@ -94,7 +93,7 @@ func (c *FieldCursor) findEntryQuery(key string, queryHash uint32) *IndexEntry {
 		if candidate &&
 			tapeKeyEqual(byteview.SliceRange(c.src, keyEntry.Start, keyEntry.End), flags, key) {
 			// Resume after the match, wrapping at the last member.
-			valueEntry := EntryAt(keyEntry, 1)
+			valueEntry := entryAt(keyEntry, 1)
 			next := index + 1
 			if next == c.count {
 				c.pos = c.first
@@ -123,7 +122,7 @@ func (c *FieldCursor) Find(key string) (Node, bool) {
 	// Hash an enriched lookup once.
 	var queryHash uint32
 	if c.hashed {
-		queryHash = HashKey(key)
+		queryHash = hashKey(key)
 	}
 	entry := c.findEntryQuery(key, queryHash)
 	if entry == nil {

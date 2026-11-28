@@ -1,8 +1,10 @@
 package kernels
 
 import (
+	"encoding/binary"
 	"math/bits"
-	"unsafe"
+
+	"github.com/thesyncim/vibejson/document"
 )
 
 func stage2NonDigitMask8(x uint64) uint64 {
@@ -19,58 +21,49 @@ func stage2NonDigitMask8(x uint64) uint64 {
 // object keys additionally fuse their colon, removing three dispatches from
 // the dominant object-member sequence.
 //
-// Unsafe contract:
-//   - n is non-negative; base names n live, immutable bytes. base may be nil
-//     only when n and len(positions) are zero. positions is monotonically
-//     increasing Stage-1 output, and every position is less than n.
-//   - entCap is non-negative. ent is nil exactly when entCap is zero; otherwise
-//     it names entCap contiguous, writable 16-byte entries that do not overlap
-//     base, positions, or slab. Root compile-time assertions pin the entry
-//     layout, kind values, and flags written here.
+// Contract:
+//   - positions is monotonically increasing Stage-1 output with every position
+//     less than len(src).
+//   - entries holds writable 16-byte entries, each containing four native
+//     uint32 fields: start, end, next, and info. Root compile-time assertions
+//     pin the entry layout, kind values, and flags written here.
 //   - slab is zeroed once at document start and preserved across chunks. st is
 //     initialized by Stage2IndexReset and preserved with the same slab; on
-//     entry, st.EntryOff is 16-byte aligned and at most entCap*16.
-//   - Source and positions remain live for the call. Mutable state and output
-//     are caller-exclusive, and this function retains no pointers.
-func Stage2IndexPositionsFused(base *byte, n int, positions []uint32, slab *[Stage2IndexSlabLen]uint64, ent *byte, entCap int, st *Stage2IndexState) {
-	basep := unsafe.Pointer(base)
-	posp := unsafe.Pointer(unsafe.SliceData(positions))
-	ptp := unsafe.Pointer(&stage2PairBad[0])
-	slabp := unsafe.Pointer(&slab[0])
-	entryp := unsafe.Pointer(ent)
-
+//     entry, st.EntryOff is 16-byte aligned and at most len(entries)*16.
+func Stage2IndexPositionsFused(src []byte, positions []uint32, slab *[Stage2IndexSlabLen]uint64, entries []document.IndexEntry, st *Stage2IndexState) {
 	bad := st.Bad
 	depth := st.Depth
 	prev := st.PrevRowIO
 	key := st.KeyRow8
 	count := st.Count
-	entryOff := st.EntryOff
+	entryPos := st.EntryOff >> 4
 	// Keep resumable quote state in one register; the entry index matters only
 	// while the high-word resume flag is set.
 	stringState := uint64(st.StringEntry) | uint64(st.InString)<<32
 	objectStringFast := st.ObjectStringFast
 	inObj := prev & 8
-	pi := 0
+	pi := uint(0)
+	posLen := uint(len(positions))
 	var j, cls, members, entryIndex, scope, parent, next, isKey uint64
 	var c, d byte
-	var p unsafe.Pointer
+	var e *document.IndexEntry
 	var info, scalarInfo uint32
-	var scan int
+	var scan uint
 	var integer, scalarOK bool
 
 dispatch:
-	if pi == len(positions) {
+	if pi >= posLen {
 		goto done
 	}
-	j = uint64(posAt(posp, pi))
+	j = uint64(positions[pi])
 	pi++
-	c = byteAt(basep, int(j))
+	c = src[j]
 	if stringState>>32 != 0 {
-		if c != '"' || uint64(uint32(stringState))<<4 >= entryOff {
+		if c != '"' || uint64(uint32(stringState)) >= entryPos {
 			bad |= 1
 			goto done
 		}
-		*(*uint32)(unsafe.Add(entryp, uintptr(uint32(stringState))*16+4)) = uint32(j + 1)
+		entries[uint32(stringState)].End = uint32(j + 1)
 		stringState = 0
 		if prev>>4&15 == stage2RowQk {
 			goto fusedColon
@@ -86,7 +79,7 @@ dispatch:
 	cls = uint64(stage2Class[c])
 
 handleKnown:
-	bad |= uint64(byteAt(ptp, int(prev|cls)))
+	bad |= uint64(stage2PairBad[byte(prev|cls)])
 	switch cls {
 	case stage2ccO, stage2ccA:
 		goto openContainer
@@ -125,7 +118,7 @@ handleKnown:
 	}
 
 openContainer:
-	if entryOff>>4 >= uint64(entCap) {
+	if entryPos >= uint64(len(entries)) {
 		bad |= Stage2IndexFull
 		goto done
 	}
@@ -134,7 +127,7 @@ openContainer:
 		bad |= Stage2IndexDeep
 		goto done
 	}
-	entryIndex = entryOff >> 4
+	entryIndex = entryPos
 	if count >= Stage2IndexMaxCount {
 		bad |= Stage2IndexCount
 	}
@@ -144,11 +137,13 @@ openContainer:
 		scope |= 8
 		info = Stage2IndexInfoObject
 	}
-	*(*uint64)(unsafe.Add(slabp, uintptr(uint64(depth)&(Stage2IndexSlabLen-1))*8)) = scope
-	p = unsafe.Add(entryp, uintptr(entryOff))
-	*(*uint64)(p) = j
-	*(*uint64)(unsafe.Add(p, 8)) = uint64(info) << 32
-	entryOff += 16
+	slab[uint64(depth)&(Stage2IndexSlabLen-1)] = scope
+	e = &entries[entryPos]
+	e.Start = uint32(j)
+	e.End = 0
+	e.Next = 0
+	e.Info = info
+	entryPos++
 	count = 0
 	if cls == stage2ccO {
 		inObj = 8
@@ -167,7 +162,7 @@ closeContainer:
 		bad |= 1
 		goto done
 	}
-	scope = *(*uint64)(unsafe.Add(slabp, uintptr(uint64(depth+1)&(Stage2IndexSlabLen-1))*8))
+	scope = slab[uint64(depth+1)&(Stage2IndexSlabLen-1)]
 	if cls == stage2ccC {
 		bad |= (scope&8 ^ 8) >> 3
 		info = Stage2IndexInfoObject
@@ -180,12 +175,12 @@ closeContainer:
 	}
 	count = scope >> 4 & (1<<26 - 1)
 	entryIndex = scope >> 32
-	p = unsafe.Add(entryp, uintptr(entryIndex)*16)
-	*(*uint32)(unsafe.Add(p, 4)) = uint32(j + 1)
-	next = entryOff>>4 - entryIndex
-	*(*uint64)(unsafe.Add(p, 8)) = next |
-		uint64(info|uint32(members&Stage2IndexMaxCount))<<32
-	parent = *(*uint64)(unsafe.Add(slabp, uintptr(uint64(depth)&(Stage2IndexSlabLen-1))*8))
+	e = &entries[entryIndex]
+	e.End = uint32(j + 1)
+	next = entryPos - entryIndex
+	e.Next = uint32(next)
+	e.Info = info | uint32(members&Stage2IndexMaxCount)
+	parent = slab[uint64(depth)&(Stage2IndexSlabLen-1)]
 	inObj = parent & 8
 	if cls == stage2ccC {
 		prev = 32 | inObj
@@ -204,61 +199,68 @@ closeContainer:
 writeKey:
 	// A complete key contributes closer, colon, and value as three consecutive
 	// positions. Load the first pair together and finish the key in two stores.
-	if len(positions)-pi < 3 {
+	if pi > uint(len(positions)) || uint(len(positions))-pi < 3 {
 		isKey = 8
 		goto writeString
 	}
-	if entryOff>>4 >= uint64(entCap) {
+	if entryPos >= uint64(len(entries)) {
 		bad |= Stage2IndexFull
 		goto done
 	}
-	next = *(*uint64)(unsafe.Add(posp, uintptr(pi)*4))
-	parent = next & uint64(^uint32(0))
-	scope = next >> 32
-	if byteAt(basep, int(parent)) != '"' || byteAt(basep, int(scope)) != ':' {
-		bad |= 1
-		goto done
+	{
+		rem := positions[pi:]
+		_ = rem[2]
+		parent = uint64(rem[0])
+		scope = uint64(rem[1])
+		if src[parent] != '"' || src[scope] != ':' {
+			bad |= 1
+			goto done
+		}
+		e = &entries[entryPos]
+		e.Start = uint32(j)
+		e.End = uint32(parent + 1)
+		e.Next = 1
+		e.Info = Stage2IndexInfoString | Stage2IndexKeyFlag
+		entryPos++
+		j = uint64(rem[2])
+		c = src[j]
+		pi += 3
 	}
-	p = unsafe.Add(entryp, uintptr(entryOff))
-	*(*uint64)(p) = j | (parent+1)<<32
-	*(*uint64)(unsafe.Add(p, 8)) = 1 | uint64(Stage2IndexInfoString|Stage2IndexKeyFlag)<<32
-	entryOff += 16
-	j = uint64(posAt(posp, pi+2))
-	c = byteAt(basep, int(j))
-	pi += 3
 	prev = 64 | inObj
 	key = 0
 	goto fusedValueKnown
 
 writeString:
-	if entryOff>>4 >= uint64(entCap) {
+	if entryPos >= uint64(len(entries)) {
 		bad |= Stage2IndexFull
 		goto done
 	}
-	entryIndex = entryOff >> 4
+	entryIndex = entryPos
 	info = Stage2IndexInfoString
 	if isKey != 0 {
 		info |= Stage2IndexKeyFlag
 	}
-	p = unsafe.Add(entryp, uintptr(entryOff))
-	*(*uint64)(p) = j
-	*(*uint64)(unsafe.Add(p, 8)) = 1 | uint64(info)<<32
-	entryOff += 16
+	e = &entries[entryPos]
+	e.Start = uint32(j)
+	e.End = 0
+	e.Next = 1
+	e.Info = info
+	entryPos++
 	stringState = uint64(uint32(entryIndex))
 	prev = 96 | isKey<<4 | inObj
 	key = 0
-	if pi == len(positions) {
+	if pi >= posLen {
 		stringState |= 1 << 32
 		goto done
 	}
-	j = uint64(posAt(posp, pi))
-	c = byteAt(basep, int(j))
+	j = uint64(positions[pi])
+	c = src[j]
 	if c != '"' {
 		bad |= 1
 		goto done
 	}
 	pi++
-	*(*uint32)(unsafe.Add(p, 4)) = uint32(j + 1)
+	e.End = uint32(j + 1)
 	if isKey != 0 {
 		goto fusedColon
 	}
@@ -274,57 +276,68 @@ writeObjectString:
 	// String-dominant object documents can finish the value and its following
 	// delimiter from one packed position load. Chunk-boundary pairs keep using
 	// the resumable string path.
-	if len(positions)-pi < 2 {
+	if pi > uint(len(positions)) || uint(len(positions))-pi < 2 {
 		isKey = 0
 		goto writeString
 	}
-	if entryOff>>4 >= uint64(entCap) {
+	if entryPos >= uint64(len(entries)) {
 		bad |= Stage2IndexFull
 		goto done
 	}
-	next = *(*uint64)(unsafe.Add(posp, uintptr(pi)*4))
-	parent = next & uint64(^uint32(0))
-	scope = next >> 32
-	if byteAt(basep, int(parent)) != '"' {
-		bad |= 1
-		goto done
+	{
+		rem := positions[pi:]
+		_ = rem[1]
+		parent = uint64(rem[0])
+		scope = uint64(rem[1])
+		if src[parent] != '"' {
+			bad |= 1
+			goto done
+		}
+		d = src[scope]
+		e = &entries[entryPos]
+		e.Start = uint32(j)
+		e.End = uint32(parent + 1)
+		e.Next = 1
+		e.Info = Stage2IndexInfoString
+		entryPos++
+		pi += 2
+		j = scope
+		c = d
 	}
-	d = byteAt(basep, int(scope))
-	p = unsafe.Add(entryp, uintptr(entryOff))
-	*(*uint64)(p) = j | (parent+1)<<32
-	*(*uint64)(unsafe.Add(p, 8)) = 1 | uint64(Stage2IndexInfoString)<<32
-	entryOff += 16
-	pi += 2
-	j = scope
-	c = d
 	prev = 96 | inObj
 	key = 0
 	goto fusedObjectDelimiterKnown
 
 writeScalar:
-	if entryOff>>4 >= uint64(entCap) {
+	if entryPos >= uint64(len(entries)) {
 		bad |= Stage2IndexFull
 		goto done
 	}
-	scan = int(j)
+	scan = uint(uint32(j))
 	scalarOK = true
 	switch c {
 	case 't':
-		if scan+4 > n || *(*uint32)(unsafe.Add(basep, scan)) != 0x65757274 {
+		if scan > uint(len(src)) {
+			scalarOK = false
+		} else if rem := src[scan:]; len(rem) < 4 || binary.LittleEndian.Uint32(rem) != 0x65757274 {
 			scalarOK = false
 		} else {
 			scan += 4
 			scalarInfo = Stage2IndexInfoBool
 		}
 	case 'f':
-		if scan+5 > n || *(*uint32)(unsafe.Add(basep, scan+1)) != 0x65736c61 {
+		if scan > uint(len(src)) {
+			scalarOK = false
+		} else if rem := src[scan:]; len(rem) < 5 || binary.LittleEndian.Uint32(rem[1:]) != 0x65736c61 {
 			scalarOK = false
 		} else {
 			scan += 5
 			scalarInfo = Stage2IndexInfoBool
 		}
 	case 'n':
-		if scan+4 > n || *(*uint32)(unsafe.Add(basep, scan)) != 0x6c6c756e {
+		if scan > uint(len(src)) {
+			scalarOK = false
+		} else if rem := src[scan:]; len(rem) < 4 || binary.LittleEndian.Uint32(rem) != 0x6c6c756e {
 			scalarOK = false
 		} else {
 			scan += 4
@@ -333,26 +346,32 @@ writeScalar:
 	default:
 		if c == '-' {
 			scan++
-			if scan >= n {
+			if scan >= uint(len(src)) {
 				scalarOK = false
 				goto scalarScanned
 			}
 		}
-		d = byteAt(basep, scan)
+		if scan >= uint(len(src)) {
+			scalarOK = false
+			goto scalarScanned
+		}
+		d = src[scan]
 		if d == '0' {
 			scan++
 		} else if '1' <= d && d <= '9' {
 			scan++
-			if scan+8 <= n {
-				invalid := stage2NonDigitMask8(loadUint64LE(basep, scan))
-				if invalid == 0 {
-					scan += 8
-				} else {
-					scan += bits.TrailingZeros64(invalid) >> 3
+			if scan <= uint(len(src)) {
+				if rem := src[scan:]; len(rem) >= 8 {
+					invalid := stage2NonDigitMask8(binary.LittleEndian.Uint64(rem))
+					if invalid == 0 {
+						scan += 8
+					} else {
+						scan += uint(bits.TrailingZeros64(invalid) >> 3)
+					}
 				}
 			}
-			for ; scan < n; scan++ {
-				d = byteAt(basep, scan)
+			for ; scan < uint(len(src)); scan++ {
+				d = src[scan]
 				if d < '0' || d > '9' {
 					break
 				}
@@ -362,65 +381,67 @@ writeScalar:
 			goto scalarScanned
 		}
 		integer = true
-		if scan < n && byteAt(basep, scan) == '.' {
+		if scan < uint(len(src)) && src[scan] == '.' {
 			integer = false
 			scan++
-			if scan >= n {
+			if scan >= uint(len(src)) {
 				scalarOK = false
 				goto scalarScanned
 			}
-			d = byteAt(basep, scan)
+			d = src[scan]
 			if d < '0' || d > '9' {
 				scalarOK = false
 				goto scalarScanned
 			}
 			scan++
-			if scan+8 <= n {
-				invalid := stage2NonDigitMask8(loadUint64LE(basep, scan))
-				if invalid == 0 {
-					scan += 8
-				} else {
-					scan += bits.TrailingZeros64(invalid) >> 3
+			if scan <= uint(len(src)) {
+				if rem := src[scan:]; len(rem) >= 8 {
+					invalid := stage2NonDigitMask8(binary.LittleEndian.Uint64(rem))
+					if invalid == 0 {
+						scan += 8
+					} else {
+						scan += uint(bits.TrailingZeros64(invalid) >> 3)
+					}
 				}
 			}
-			for ; scan < n; scan++ {
-				d = byteAt(basep, scan)
+			for ; scan < uint(len(src)); scan++ {
+				d = src[scan]
 				if d < '0' || d > '9' {
 					break
 				}
 			}
 		}
-		if scan < n {
-			d = byteAt(basep, scan)
+		if scan < uint(len(src)) {
+			d = src[scan]
 			if d == 'e' || d == 'E' {
 				integer = false
 				scan++
-				if scan < n {
-					d = byteAt(basep, scan)
+				if scan < uint(len(src)) {
+					d = src[scan]
 					if d == '+' || d == '-' {
 						scan++
 					}
 				}
-				if scan >= n {
+				if scan >= uint(len(src)) {
 					scalarOK = false
 					goto scalarScanned
 				}
-				d = byteAt(basep, scan)
+				d = src[scan]
 				if d < '0' || d > '9' {
 					scalarOK = false
 					goto scalarScanned
 				}
 				scan++
-				if scan+8 <= n {
-					invalid := stage2NonDigitMask8(loadUint64LE(basep, scan))
+				if scan <= uint(len(src)) && uint(len(src))-scan >= 8 {
+					invalid := stage2NonDigitMask8(binary.LittleEndian.Uint64(src[scan:]))
 					if invalid == 0 {
 						scan += 8
 					} else {
-						scan += bits.TrailingZeros64(invalid) >> 3
+						scan += uint(bits.TrailingZeros64(invalid) >> 3)
 					}
 				}
-				for ; scan < n; scan++ {
-					d = byteAt(basep, scan)
+				for ; scan < uint(len(src)); scan++ {
+					d = src[scan]
 					if d < '0' || d > '9' {
 						break
 					}
@@ -434,8 +455,8 @@ writeScalar:
 	}
 
 scalarScanned:
-	if scalarOK && scan < n {
-		d = byteAt(basep, scan)
+	if scalarOK && scan < uint(len(src)) {
+		d = src[scan]
 		if stage2ScalarEnd[d] == 0 {
 			scalarOK = false
 		}
@@ -444,10 +465,12 @@ scalarScanned:
 		bad |= 1
 		goto done
 	}
-	p = unsafe.Add(entryp, uintptr(entryOff))
-	*(*uint64)(p) = j | uint64(uint32(scan))<<32
-	*(*uint64)(unsafe.Add(p, 8)) = 1 | uint64(scalarInfo)<<32
-	entryOff += 16
+	e = &entries[entryPos]
+	e.Start = uint32(j)
+	e.End = uint32(scan)
+	e.Next = 1
+	e.Info = scalarInfo
+	entryPos++
 	prev = 112 | inObj
 	key = 0
 	if inObj != 0 {
@@ -459,11 +482,11 @@ scalarScanned:
 	goto dispatch
 
 fusedKey:
-	if pi == len(positions) {
+	if pi >= posLen {
 		goto done
 	}
-	j = uint64(posAt(posp, pi))
-	c = byteAt(basep, int(j))
+	j = uint64(positions[pi])
+	c = src[j]
 	if c != '"' {
 		pi++
 		cls = uint64(stage2Class[c])
@@ -473,11 +496,11 @@ fusedKey:
 	goto writeKey
 
 fusedColon:
-	if pi == len(positions) {
+	if pi >= posLen {
 		goto done
 	}
-	j = uint64(posAt(posp, pi))
-	c = byteAt(basep, int(j))
+	j = uint64(positions[pi])
+	c = src[j]
 	if c != ':' {
 		pi++
 		cls = uint64(stage2Class[c])
@@ -489,11 +512,11 @@ fusedColon:
 	goto fusedValue
 
 fusedValue:
-	if pi == len(positions) {
+	if pi >= posLen {
 		goto done
 	}
-	j = uint64(posAt(posp, pi))
-	c = byteAt(basep, int(j))
+	j = uint64(positions[pi])
+	c = src[j]
 	pi++
 fusedValueKnown:
 	switch c {
@@ -518,11 +541,11 @@ fusedValueKnown:
 	}
 
 fusedObjectComma:
-	if pi == len(positions) {
+	if pi >= posLen {
 		goto done
 	}
-	j = uint64(posAt(posp, pi))
-	c = byteAt(basep, int(j))
+	j = uint64(positions[pi])
+	c = src[j]
 	pi++
 fusedObjectDelimiterKnown:
 	if c == ',' {
@@ -543,11 +566,11 @@ fusedObjectDelimiterKnown:
 	goto handleKnown
 
 fusedArrayValue:
-	if pi == len(positions) {
+	if pi >= posLen {
 		goto done
 	}
-	j = uint64(posAt(posp, pi))
-	c = byteAt(basep, int(j))
+	j = uint64(positions[pi])
+	c = src[j]
 	pi++
 	switch c {
 	case '"':
@@ -575,11 +598,11 @@ fusedArrayValue:
 	}
 
 fusedArrayComma:
-	if pi == len(positions) {
+	if pi >= posLen {
 		goto done
 	}
-	j = uint64(posAt(posp, pi))
-	c = byteAt(basep, int(j))
+	j = uint64(positions[pi])
+	c = src[j]
 	pi++
 	if c == ',' {
 		count++
@@ -603,7 +626,7 @@ done:
 	st.PrevRowIO = prev
 	st.KeyRow8 = key
 	st.Count = count
-	st.EntryOff = entryOff
+	st.EntryOff = entryPos << 4
 	st.StringEntry = uint32(stringState)
 	st.InString = uint32(stringState >> 32)
 }

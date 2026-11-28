@@ -2,6 +2,7 @@ package vibejson
 
 import (
 	"encoding"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -58,7 +59,7 @@ func dynamicEncodeBoxForSlow(typ reflect.Type, escapeHTML bool, cache *sync.Map,
 	compiler.inlineFields = cache == &dynamicEncodeInlineNodes
 	node, err := compiler.compile(typ, typ.String())
 	if err == nil {
-		computeEncPtrMarshaler(node, make(map[*typedNode]bool))
+		compiler.prepareEncoderAddressability()
 	}
 	candidate := &dynamicEncodeEntry{node: node, err: err}
 	if err == nil {
@@ -76,9 +77,7 @@ func dynamicEncodeBoxForSlow(typ reflect.Type, escapeHTML bool, cache *sync.Map,
 	return cached, cached.err
 }
 
-// encodeAny encodes the concrete value stored in an interface.
-func (e *encodeState) encodeAny(src unsafe.Pointer) error {
-	value := *(*any)(src)
+func (e *encodeState) encodeAnyValue(value any, inline bool) error {
 	switch concrete := value.(type) {
 	case nil:
 		e.dst = append(e.dst, "null"...)
@@ -101,50 +100,67 @@ func (e *encodeState) encodeAny(src unsafe.Pointer) error {
 	case int64:
 		e.dst = appendCompactInt(e.dst, concrete)
 		return nil
+	case map[string]int:
+		return e.encodeMapStringInt(concrete)
+	case map[string]int64:
+		return e.encodeMapStringInt64(concrete)
+	case map[string]string:
+		return e.encodeMapStringString(concrete)
+	case map[string]float64:
+		return e.encodeMapStringFloat64(concrete)
+	case map[string]bool:
+		return e.encodeMapStringBool(concrete)
+	case map[string]json.RawMessage:
+		return e.encodeMapStringRawMessage(concrete)
+	case json.RawMessage:
+		return e.encodeRawMessage(concrete)
+	case map[string]any:
+		if !inline {
+			return e.encodeMapStringAny(concrete)
+		}
+	case []any:
+		if !inline {
+			return e.encodeSliceAny(concrete)
+		}
 	}
-	if e.depth >= DefaultMaxDepth {
-		return &EncodeError{Reason: "maximum nesting depth exceeded"}
+	if inline {
+		return e.encodeDynamicValue(reflect.ValueOf(value), &dynamicEncodeInlineNodes)
 	}
 	return e.encodeDynamicValue(reflect.ValueOf(value), &dynamicEncodeNodes)
 }
 
-// encodeAnyInline is the opt-in dynamic-interface specialization.
-func (e *encodeState) encodeAnyInline(src unsafe.Pointer) error {
-	value := *(*any)(src)
-	switch concrete := value.(type) {
-	case nil:
+func (e *encodeState) encodeSliceAny(values []any) error {
+	if values == nil {
 		e.dst = append(e.dst, "null"...)
-		return nil
-	case bool:
-		if concrete {
-			e.dst = append(e.dst, "true"...)
-		} else {
-			e.dst = append(e.dst, "false"...)
-		}
-		return nil
-	case string:
-		e.dst = appendEncodedJSONString(e.dst, concrete, e.escapeHTML)
-		return nil
-	case float64:
-		return e.encodeFloat(concrete, 64)
-	case int:
-		e.dst = appendCompactInt(e.dst, int64(concrete))
-		return nil
-	case int64:
-		e.dst = appendCompactInt(e.dst, concrete)
 		return nil
 	}
 	if e.depth >= DefaultMaxDepth {
 		return &EncodeError{Reason: "maximum nesting depth exceeded"}
 	}
-	return e.encodeDynamicValue(reflect.ValueOf(value), &dynamicEncodeInlineNodes)
+	if len(values) == 0 {
+		e.dst = append(e.dst, '[', ']')
+		return nil
+	}
+	e.depth++
+	e.dst = append(e.dst, '[')
+	for i := range values {
+		if i > 0 {
+			e.dst = append(e.dst, ',')
+		}
+		if err := e.encodeAnyValue(values[i], false); err != nil {
+			e.depth--
+			return prependEncodePathIndex(err, i)
+		}
+	}
+	e.dst = append(e.dst, ']')
+	e.depth--
+	return nil
 }
 
 // encodeDynamicValue encodes a concrete value through its cached plan.
+// Interface dispatch adds no JSON nesting: concrete containers count their own
+// depth, while pointer/interface cycles are bounded by the pointer-hop budget.
 func (e *encodeState) encodeDynamicValue(value reflect.Value, cache *sync.Map) error {
-	if e.depth >= DefaultMaxDepth {
-		return &EncodeError{Reason: "maximum nesting depth exceeded"}
-	}
 	entry, err := dynamicEncodeBoxFor(value.Type(), e.escapeHTML, cache)
 	if err != nil {
 		return &EncodeError{Reason: err.Error()}
@@ -156,14 +172,14 @@ func (e *encodeState) encodeDynamicValue(value reflect.Value, cache *sync.Map) e
 		box = entry.pool.New().(*dynamicEncodeBox)
 	}
 	box.value.Elem().Set(value)
-	e.depth++
 	var encodeErr error
-	if entry.node.baseKind == typedMap {
+	if entry.node.encNonAddrKind == typedMap {
 		encodeErr = e.encodeMapValue(entry.node, box.value.Elem(), box)
+	} else if entry.node.encHasPtrMarshaler {
+		encodeErr = e.encodeNonAddressableMarshaler(entry.node, box.value.UnsafePointer())
 	} else {
-		encodeErr = e.encodeNonAddressable(entry.node, box.value.UnsafePointer())
+		encodeErr = e.encodeKind(entry.node, box.value.UnsafePointer(), entry.node.encNonAddrKind)
 	}
-	e.depth--
 	box.value.Elem().SetZero()
 	if box.mapKey.IsValid() {
 		box.mapKey.SetZero()
@@ -172,14 +188,6 @@ func (e *encodeState) encodeDynamicValue(value reflect.Value, cache *sync.Map) e
 		entry.pool.Put(box)
 	}
 	return encodeErr
-}
-
-// encodeNonAddressable encodes a map or interface value without addressability.
-func (e *encodeState) encodeNonAddressable(node *typedNode, src unsafe.Pointer) error {
-	if node.encHasPtrMarshaler {
-		return e.encodeNonAddressableMarshaler(node, src)
-	}
-	return e.encodeKind(node, src, node.encNonAddrKind)
 }
 
 // encodeNonAddressableMarshaler handles the cold struct/array envelope for a
@@ -199,8 +207,344 @@ func (e *encodeState) encodeNonAddressableMarshaler(node *typedNode, src unsafe.
 
 // encodeMap writes a map as a byte-sorted object.
 func (e *encodeState) encodeMap(node *typedNode, src unsafe.Pointer) error {
+	switch node.mapFastKind {
+	case mapFastStringInt:
+		return e.encodeMapStringInt(*(*map[string]int)(src))
+	case mapFastStringInt64:
+		return e.encodeMapStringInt64(*(*map[string]int64)(src))
+	case mapFastStringString:
+		return e.encodeMapStringString(*(*map[string]string)(src))
+	case mapFastStringFloat64:
+		return e.encodeMapStringFloat64(*(*map[string]float64)(src))
+	case mapFastStringBool:
+		return e.encodeMapStringBool(*(*map[string]bool)(src))
+	case mapFastStringAny:
+		return e.encodeMapStringAny(*(*map[string]any)(src))
+	case mapFastStringRawMessage:
+		return e.encodeMapStringRawMessage(*(*map[string]json.RawMessage)(src))
+	}
 	mapValue := reflect.NewAt(node.typ, src).Elem()
 	return e.encodeMapValue(node, mapValue, nil)
+}
+
+type stringMapPair[V any] struct {
+	k string
+	v V
+}
+
+func stringKeyGreater(a, b string) bool {
+	if len(a) > 0 && len(b) > 0 && a[0] != b[0] {
+		return a[0] > b[0]
+	}
+	return a > b
+}
+
+func sortStringMapPairs[V any](entries []stringMapPair[V]) {
+	if len(entries) <= 16 {
+		for i := 1; i < len(entries); i++ {
+			cur := entries[i]
+			j := i - 1
+			for j >= 0 && stringKeyGreater(entries[j].k, cur.k) {
+				entries[j+1] = entries[j]
+				j--
+			}
+			entries[j+1] = cur
+		}
+		return
+	}
+	slices.SortFunc(entries, func(a, b stringMapPair[V]) int {
+		return strings.Compare(a.k, b.k)
+	})
+}
+
+func (e *encodeState) encodeMapStringInt(m map[string]int) error {
+	if m == nil {
+		e.dst = append(e.dst, "null"...)
+		return nil
+	}
+	if e.depth >= DefaultMaxDepth {
+		return &EncodeError{Reason: "maximum nesting depth exceeded"}
+	}
+	n := len(m)
+	if n == 0 {
+		e.dst = append(e.dst, '{', '}')
+		return nil
+	}
+	var stack [16]stringMapPair[int]
+	var entries []stringMapPair[int]
+	if n <= len(stack) {
+		entries = stack[:0]
+	} else {
+		entries = make([]stringMapPair[int], 0, n)
+	}
+	for k, v := range m {
+		entries = append(entries, stringMapPair[int]{k: k, v: v})
+	}
+	sortStringMapPairs(entries)
+	dst := e.dst
+	escapeHTML := e.escapeHTML
+	dst = append(dst, '{')
+	for i := range entries {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendEncodedJSONString(dst, entries[i].k, escapeHTML)
+		v := entries[i].v
+		if uint(v) < 10 {
+			dst = append(dst, ':', byte('0'+v))
+		} else {
+			dst = append(dst, ':')
+			dst = appendCompactInt(dst, int64(v))
+		}
+	}
+	e.dst = append(dst, '}')
+	return nil
+}
+
+func (e *encodeState) encodeMapStringInt64(m map[string]int64) error {
+	if m == nil {
+		e.dst = append(e.dst, "null"...)
+		return nil
+	}
+	if e.depth >= DefaultMaxDepth {
+		return &EncodeError{Reason: "maximum nesting depth exceeded"}
+	}
+	n := len(m)
+	if n == 0 {
+		e.dst = append(e.dst, '{', '}')
+		return nil
+	}
+	var stack [16]stringMapPair[int64]
+	var entries []stringMapPair[int64]
+	if n <= len(stack) {
+		entries = stack[:0]
+	} else {
+		entries = make([]stringMapPair[int64], 0, n)
+	}
+	for k, v := range m {
+		entries = append(entries, stringMapPair[int64]{k: k, v: v})
+	}
+	sortStringMapPairs(entries)
+	dst := e.dst
+	escapeHTML := e.escapeHTML
+	dst = append(dst, '{')
+	for i := range entries {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendEncodedJSONString(dst, entries[i].k, escapeHTML)
+		dst = append(dst, ':')
+		dst = appendCompactInt(dst, entries[i].v)
+	}
+	e.dst = append(dst, '}')
+	return nil
+}
+
+func (e *encodeState) encodeMapStringString(m map[string]string) error {
+	if m == nil {
+		e.dst = append(e.dst, "null"...)
+		return nil
+	}
+	if e.depth >= DefaultMaxDepth {
+		return &EncodeError{Reason: "maximum nesting depth exceeded"}
+	}
+	n := len(m)
+	if n == 0 {
+		e.dst = append(e.dst, '{', '}')
+		return nil
+	}
+	var stack [16]stringMapPair[string]
+	var entries []stringMapPair[string]
+	if n <= len(stack) {
+		entries = stack[:0]
+	} else {
+		entries = make([]stringMapPair[string], 0, n)
+	}
+	for k, v := range m {
+		entries = append(entries, stringMapPair[string]{k: k, v: v})
+	}
+	sortStringMapPairs(entries)
+	dst := e.dst
+	escapeHTML := e.escapeHTML
+	dst = append(dst, '{')
+	for i := range entries {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendEncodedJSONString(dst, entries[i].k, escapeHTML)
+		dst = append(dst, ':')
+		dst = appendEncodedJSONString(dst, entries[i].v, escapeHTML)
+	}
+	e.dst = append(dst, '}')
+	return nil
+}
+
+func (e *encodeState) encodeMapStringFloat64(m map[string]float64) error {
+	if m == nil {
+		e.dst = append(e.dst, "null"...)
+		return nil
+	}
+	if e.depth >= DefaultMaxDepth {
+		return &EncodeError{Reason: "maximum nesting depth exceeded"}
+	}
+	n := len(m)
+	if n == 0 {
+		e.dst = append(e.dst, '{', '}')
+		return nil
+	}
+	var stack [16]stringMapPair[float64]
+	var entries []stringMapPair[float64]
+	if n <= len(stack) {
+		entries = stack[:0]
+	} else {
+		entries = make([]stringMapPair[float64], 0, n)
+	}
+	for k, v := range m {
+		entries = append(entries, stringMapPair[float64]{k: k, v: v})
+	}
+	sortStringMapPairs(entries)
+	e.depth++
+	e.dst = append(e.dst, '{')
+	for i := range entries {
+		if i > 0 {
+			e.dst = append(e.dst, ',')
+		}
+		e.dst = appendEncodedJSONString(e.dst, entries[i].k, e.escapeHTML)
+		e.dst = append(e.dst, ':')
+		if err := e.encodeFloat(entries[i].v, 64); err != nil {
+			e.depth--
+			return prependEncodePathField(err, entries[i].k)
+		}
+	}
+	e.dst = append(e.dst, '}')
+	e.depth--
+	return nil
+}
+
+func (e *encodeState) encodeMapStringBool(m map[string]bool) error {
+	if m == nil {
+		e.dst = append(e.dst, "null"...)
+		return nil
+	}
+	if e.depth >= DefaultMaxDepth {
+		return &EncodeError{Reason: "maximum nesting depth exceeded"}
+	}
+	n := len(m)
+	if n == 0 {
+		e.dst = append(e.dst, '{', '}')
+		return nil
+	}
+	var stack [16]stringMapPair[bool]
+	var entries []stringMapPair[bool]
+	if n <= len(stack) {
+		entries = stack[:0]
+	} else {
+		entries = make([]stringMapPair[bool], 0, n)
+	}
+	for k, v := range m {
+		entries = append(entries, stringMapPair[bool]{k: k, v: v})
+	}
+	sortStringMapPairs(entries)
+	dst := e.dst
+	escapeHTML := e.escapeHTML
+	dst = append(dst, '{')
+	for i := range entries {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendEncodedJSONString(dst, entries[i].k, escapeHTML)
+		if entries[i].v {
+			dst = append(dst, ":true"...)
+		} else {
+			dst = append(dst, ":false"...)
+		}
+	}
+	e.dst = append(dst, '}')
+	return nil
+}
+
+func (e *encodeState) encodeMapStringAny(m map[string]any) error {
+	if m == nil {
+		e.dst = append(e.dst, "null"...)
+		return nil
+	}
+	if e.depth >= DefaultMaxDepth {
+		return &EncodeError{Reason: "maximum nesting depth exceeded"}
+	}
+	n := len(m)
+	if n == 0 {
+		e.dst = append(e.dst, '{', '}')
+		return nil
+	}
+	var stack [16]stringMapPair[any]
+	var entries []stringMapPair[any]
+	if n <= len(stack) {
+		entries = stack[:0]
+	} else {
+		entries = make([]stringMapPair[any], 0, n)
+	}
+	for k, v := range m {
+		entries = append(entries, stringMapPair[any]{k: k, v: v})
+	}
+	sortStringMapPairs(entries)
+	e.depth++
+	e.dst = append(e.dst, '{')
+	for i := range entries {
+		if i > 0 {
+			e.dst = append(e.dst, ',')
+		}
+		e.dst = appendEncodedJSONString(e.dst, entries[i].k, e.escapeHTML)
+		e.dst = append(e.dst, ':')
+		if err := e.encodeAnyValue(entries[i].v, false); err != nil {
+			e.depth--
+			return prependEncodePathField(err, entries[i].k)
+		}
+	}
+	e.dst = append(e.dst, '}')
+	e.depth--
+	return nil
+}
+
+func (e *encodeState) encodeMapStringRawMessage(m map[string]json.RawMessage) error {
+	if m == nil {
+		e.dst = append(e.dst, "null"...)
+		return nil
+	}
+	if e.depth >= DefaultMaxDepth {
+		return &EncodeError{Reason: "maximum nesting depth exceeded"}
+	}
+	n := len(m)
+	if n == 0 {
+		e.dst = append(e.dst, '{', '}')
+		return nil
+	}
+	var stack [16]stringMapPair[json.RawMessage]
+	var entries []stringMapPair[json.RawMessage]
+	if n <= len(stack) {
+		entries = stack[:0]
+	} else {
+		entries = make([]stringMapPair[json.RawMessage], 0, n)
+	}
+	for k, v := range m {
+		entries = append(entries, stringMapPair[json.RawMessage]{k: k, v: v})
+	}
+	sortStringMapPairs(entries)
+	e.depth++
+	e.dst = append(e.dst, '{')
+	for i := range entries {
+		if i > 0 {
+			e.dst = append(e.dst, ',')
+		}
+		e.dst = appendEncodedJSONString(e.dst, entries[i].k, e.escapeHTML)
+		e.dst = append(e.dst, ':')
+		if err := e.encodeRawMessage(entries[i].v); err != nil {
+			e.depth--
+			return prependEncodePathField(err, entries[i].k)
+		}
+	}
+	e.dst = append(e.dst, '}')
+	e.depth--
+	return nil
 }
 
 // encodeMapValue is shared by addressable and interface maps.
@@ -213,6 +557,12 @@ func (e *encodeState) encodeMapValue(node *typedNode, mapValue reflect.Value, dy
 		return &EncodeError{Reason: "maximum nesting depth exceeded"}
 	}
 	mapLen := mapValue.Len()
+	if mapLen == 0 {
+		// Empty objects still obey the depth limit, but need no iterator,
+		// sorting, or borrowed key/value storage.
+		e.dst = append(e.dst, '{', '}')
+		return nil
+	}
 	retainScratch := mapLen <= node.encScratchLimit
 	e.depth++
 	numericKeys := !node.mapKeyTextEncode && (node.mapKeyKind == mapKeyInt || node.mapKeyKind == mapKeyUint)
@@ -414,7 +764,12 @@ func mapKeyName(node *typedNode, key reflect.Value) (string, error) {
 		if key.Kind() == reflect.Pointer && key.IsNil() {
 			return "", nil
 		}
-		marshaler := key.Interface().(encoding.TextMarshaler)
+		marshaler, ok := key.Interface().(encoding.TextMarshaler)
+		if !ok {
+			// A nil interface is a valid Go map key, but it has no method
+			// receiver that can produce a JSON object member name.
+			return "", errors.New("cannot encode nil TextMarshaler map key")
+		}
 		text, err := marshaler.MarshalText()
 		if err != nil {
 			return "", err
@@ -448,12 +803,13 @@ func (e *encodeState) encodeQuoted(node *typedNode, src unsafe.Pointer) error {
 		src = pointer
 	}
 	if node.baseKind == typedString {
-		inner := appendEncodedJSONString(nil, *(*string)(src), e.escapeHTML)
-		e.dst = appendEncodedJSONString(e.dst, string(inner), false)
+		var scratch [128]byte
+		inner := appendEncodedJSONString(scratch[:0], *(*string)(src), e.escapeHTML)
+		e.dst = appendEncodedJSONBytes(e.dst, inner, false)
 		return nil
 	}
 	e.dst = append(e.dst, '"')
-	if err := e.encode(node, src); err != nil {
+	if err := e.encodeKind(node, src, node.encKind); err != nil {
 		return err
 	}
 	e.dst = append(e.dst, '"')
@@ -486,7 +842,7 @@ func (e *encodeState) encodeNumberLiteral(literal string) error {
 
 // typedValueIsEmpty reports the omitempty emptiness of the value at src,
 // matching encoding/json: false, zero numbers, empty strings, nil pointers,
-// and zero-length slices.
+// and zero-length arrays, slices, and maps.
 func typedValueIsEmpty(node *typedNode, src unsafe.Pointer) bool {
 	switch node.baseKind {
 	case typedBool:
@@ -530,16 +886,16 @@ func typedValueIsEmpty(node *typedNode, src unsafe.Pointer) bool {
 		return reflect.NewAt(node.typ, src).Elem().Len() == 0
 	case typedAny, typedIface, typedAnyInline, typedIfaceInline:
 		return reflect.NewAt(node.typ, src).Elem().IsNil()
-	default:
-		return false
+	case typedInvalid:
+		// A custom method can recover an unsupported collection layout before
+		// baseKind is set. Omission still follows the collection's Go length,
+		// independently of the representation returned by that method.
+		switch node.typ.Kind() {
+		case reflect.Array, reflect.Slice, reflect.Map:
+			return reflect.NewAt(node.typ, src).Elem().Len() == 0
+		}
 	}
-}
-
-func typedValueShouldOmit(node *typedNode, src unsafe.Pointer, omit typedOmit) bool {
-	if omit&typedOmitEmpty != 0 && typedValueIsEmpty(node, src) {
-		return true
-	}
-	return omit&typedOmitZero != 0 && typedValueIsZero(node, src, typedZeroMethod(omit>>typedOmitZeroMethodShift))
+	return false
 }
 
 // typedValueIsZero matches encoding/json's omitzero rules. Method selection is
@@ -555,9 +911,9 @@ func typedValueIsZero(node *typedNode, src unsafe.Pointer, method typedZeroMetho
 				value.Interface().(isZeroer).IsZero()
 		case typedZeroPointer:
 			return value.IsNil() || value.Interface().(isZeroer).IsZero()
-		case typedZeroValue:
-			return value.Interface().(isZeroer).IsZero()
-		case typedZeroAddress:
+		case typedZeroValue, typedZeroAddress:
+			// For a value method, *T dispatches through Go's receiver-copy
+			// wrapper without allocating a separate reflection interface box.
 			return value.Addr().Interface().(isZeroer).IsZero()
 		}
 	}

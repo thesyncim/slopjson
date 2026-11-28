@@ -233,9 +233,9 @@ func decodeBody(op operation, structural bool) []string {
 	case "map":
 		return []string{"fieldErr = cursor.decodeCompiledMap(fieldNode, fieldDst)"}
 	case "any":
-		return []string{"fieldErr = cursor.decodeCompiledAny(fieldDst)"}
+		return []string{"fieldErr = cursor.decodeCompiledAnyValue((*any)(fieldDst), false)"}
 	case "anyInline":
-		return []string{"fieldErr = cursor.decodeCompiledAnyInline(fieldDst)"}
+		return []string{"fieldErr = cursor.decodeCompiledAnyValue((*any)(fieldDst), true)"}
 	case "bytes":
 		return []string{"fieldErr = cursor.decodeCompiledBytes(fieldNode, fieldDst)"}
 	case "quoted":
@@ -252,9 +252,9 @@ func decodeBody(op operation, structural bool) []string {
 			"}",
 		}
 	case "iface":
-		return []string{"fieldErr = cursor.decodeCompiledIface(fieldNode, fieldDst)"}
+		return []string{"fieldErr = cursor.decodeCompiledIfaceValue(fieldNode, reflect.NewAt(fieldNode.typ, fieldDst).Elem(), false)"}
 	case "ifaceInline":
-		return []string{"fieldErr = cursor.decodeCompiledIface(fieldNode, fieldDst)"}
+		return []string{"fieldErr = cursor.decodeCompiledIfaceValue(fieldNode, reflect.NewAt(fieldNode.typ, fieldDst).Elem(), true)"}
 	default:
 		panic("missing decode body for " + op.name)
 	}
@@ -313,7 +313,7 @@ func encodeBody(op operation, src, node, action string) []string {
 	case "quoted":
 		return []string{action + "e.encodeQuoted(" + node + ", " + src + ")"}
 	case "marshaler":
-		return []string{action + "e.encodeMarshaler(" + node + ", " + src + ")"}
+		return []string{action + "e.encodeKind(" + node + ", " + src + ", " + node + ".encKind)"}
 	default:
 		panic("missing encode body for " + op.name)
 	}

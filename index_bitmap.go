@@ -2,41 +2,33 @@ package vibejson
 
 import (
 	"math/bits"
-	"unsafe"
 
 	"github.com/thesyncim/vibejson/document"
 	simdkernels "github.com/thesyncim/vibejson/x/kernels"
 )
 
-// The Go SIMD index engine writes the private 16-byte tape layout directly.
+// The Go SIMD index engine writes the typed document.IndexEntry tape directly.
 // Escaped flags are applied after the forward position machine completes each
 // chunk.
 
-// The machine hardcodes the tape layout; these equalities pin the
-// private packing to the constants it writes.
+// These equalities pin the machine's packed info constants to document's layout.
 const (
-	_ = uint(unsafe.Sizeof(IndexEntry{}) - 16)
-	_ = uint(16 - unsafe.Sizeof(IndexEntry{}))
-	_ = uint(unsafe.Offsetof(IndexEntry{}.Start) - 0)
-	_ = uint(unsafe.Offsetof(IndexEntry{}.End) - 4)
-	_ = uint(unsafe.Offsetof(IndexEntry{}.Next) - 8)
-	_ = uint(unsafe.Offsetof(IndexEntry{}.Info) - 12)
-	_ = uint(uint32(document.Object)<<InfoKindShift - simdkernels.Stage2IndexInfoObject)
-	_ = uint(simdkernels.Stage2IndexInfoObject - uint32(document.Object)<<InfoKindShift)
-	_ = uint(uint32(document.Array)<<InfoKindShift - simdkernels.Stage2IndexInfoArray)
-	_ = uint(simdkernels.Stage2IndexInfoArray - uint32(document.Array)<<InfoKindShift)
-	_ = uint(uint32(document.String)<<InfoKindShift - simdkernels.Stage2IndexInfoString)
-	_ = uint(simdkernels.Stage2IndexInfoString - uint32(document.String)<<InfoKindShift)
-	_ = uint(uint32(document.Number)<<InfoKindShift - simdkernels.Stage2IndexInfoNumber)
-	_ = uint(simdkernels.Stage2IndexInfoNumber - uint32(document.Number)<<InfoKindShift)
-	_ = uint(uint32(document.Bool)<<InfoKindShift - simdkernels.Stage2IndexInfoBool)
-	_ = uint(simdkernels.Stage2IndexInfoBool - uint32(document.Bool)<<InfoKindShift)
-	_ = uint(uint32(document.Null)<<InfoKindShift - simdkernels.Stage2IndexInfoNull)
-	_ = uint(simdkernels.Stage2IndexInfoNull - uint32(document.Null)<<InfoKindShift)
-	_ = uint(uint32(TapeFlagKey)<<InfoFlagsShift - simdkernels.Stage2IndexKeyFlag)
-	_ = uint(simdkernels.Stage2IndexKeyFlag - uint32(TapeFlagKey)<<InfoFlagsShift)
-	_ = uint(uint32(TapeFlagInt)<<InfoFlagsShift - simdkernels.Stage2IndexIntFlag)
-	_ = uint(simdkernels.Stage2IndexIntFlag - uint32(TapeFlagInt)<<InfoFlagsShift)
+	_ = uint(uint32(document.Object)<<infoKindShift - simdkernels.Stage2IndexInfoObject)
+	_ = uint(simdkernels.Stage2IndexInfoObject - uint32(document.Object)<<infoKindShift)
+	_ = uint(uint32(document.Array)<<infoKindShift - simdkernels.Stage2IndexInfoArray)
+	_ = uint(simdkernels.Stage2IndexInfoArray - uint32(document.Array)<<infoKindShift)
+	_ = uint(uint32(document.String)<<infoKindShift - simdkernels.Stage2IndexInfoString)
+	_ = uint(simdkernels.Stage2IndexInfoString - uint32(document.String)<<infoKindShift)
+	_ = uint(uint32(document.Number)<<infoKindShift - simdkernels.Stage2IndexInfoNumber)
+	_ = uint(simdkernels.Stage2IndexInfoNumber - uint32(document.Number)<<infoKindShift)
+	_ = uint(uint32(document.Bool)<<infoKindShift - simdkernels.Stage2IndexInfoBool)
+	_ = uint(simdkernels.Stage2IndexInfoBool - uint32(document.Bool)<<infoKindShift)
+	_ = uint(uint32(document.Null)<<infoKindShift - simdkernels.Stage2IndexInfoNull)
+	_ = uint(simdkernels.Stage2IndexInfoNull - uint32(document.Null)<<infoKindShift)
+	_ = uint(uint32(tapeFlagKey)<<infoFlagsShift - simdkernels.Stage2IndexKeyFlag)
+	_ = uint(simdkernels.Stage2IndexKeyFlag - uint32(tapeFlagKey)<<infoFlagsShift)
+	_ = uint(uint32(tapeFlagInt)<<infoFlagsShift - simdkernels.Stage2IndexIntFlag)
+	_ = uint(simdkernels.Stage2IndexIntFlag - uint32(tapeFlagInt)<<infoFlagsShift)
 	_ = uint(fastWalkMaxDepth - simdkernels.Stage2IndexMaxDepth)
 	_ = uint(simdkernels.Stage2IndexMaxDepth - fastWalkMaxDepth)
 )
@@ -48,9 +40,10 @@ const (
 // documents keep the portable builder, which carries the explicit check.
 const indexBitmapMaxBytes = 1 << 27
 
-// BuildIndexBitmap is retained as the internal differential-test entry point.
-func BuildIndexBitmap(src []byte, storage []IndexEntry) (entries []IndexEntry, ok bool) {
-	return buildIndexPositions(src, storage)
+// buildIndexBitmap is retained as the internal differential-test entry point.
+func buildIndexBitmap(src []byte, storage []IndexEntry) (entries []IndexEntry, ok bool) {
+	entries, _, ok = buildIndexPositions(src, storage)
+	return entries, ok
 }
 
 // indexBitmapFinish applies escaped flags from the per-block masks. Scalar
@@ -96,6 +89,13 @@ func indexBitmapFinish(entries []IndexEntry, toOff uint64,
 
 			p := uint32(chunkPos + i*64 + bit)
 			lo, hi := escapeState.entry+1, total
+			for step := 8; lo+step < hi; step <<= 1 {
+				if entries[lo+step].Start >= p {
+					hi = lo + step
+					break
+				}
+				lo += step + 1
+			}
 			for lo < hi {
 				mid := int(uint(lo+hi) >> 1)
 				if entries[mid].Start < p {
@@ -112,7 +112,7 @@ func indexBitmapFinish(entries []IndexEntry, toOff uint64,
 			if e.Kind() != document.String {
 				return false
 			}
-			e.Info |= uint32(TapeFlagEscaped) << InfoFlagsShift
+			e.Info |= uint32(tapeFlagEscaped) << infoFlagsShift
 			escapeState.entry = entryIndex
 			escapeState.seen = true
 			bitCursor = bit + 1

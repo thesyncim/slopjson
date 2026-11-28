@@ -1,7 +1,7 @@
 package vibejson
 
 import (
-	"unsafe"
+	"encoding/binary"
 
 	simdkernels "github.com/thesyncim/vibejson/x/kernels"
 )
@@ -9,26 +9,54 @@ import (
 // buildIndexPositions writes a production index from a forward-only packed
 // structural stream. Stage 1 emits exact quote boundaries; stage 2 consumes
 // each position once and patches strings and containers at their closers.
-func buildIndexPositions(src []byte, storage []IndexEntry) (entries []IndexEntry, ok bool) {
+func buildIndexPositions(src []byte, storage []IndexEntry) (entries []IndexEntry, fallbackNumberMode uint8, ok bool) {
 	n := len(src)
-	base := sliceBase(src)
-	full := storage[:cap(storage)]
-	var entBase *byte
-	if cap(storage) != 0 {
-		entBase = (*byte)(unsafe.Pointer(unsafe.SliceData(full)))
-	}
+	fullBlocks := n / 64
 
 	var stream simdkernels.Stage1IndexStream
+	var positions [simdkernels.Stage1ChunkBlocks*64 + 64]uint32
+	var meta simdkernels.Stage1IndexMeta
+
+	firstCount := 0
+	firstWritten := 0
+	if fullBlocks > 0 {
+		firstCount = min(simdkernels.Stage1ChunkBlocks, fullBlocks)
+		meta.Sample = true
+		firstWritten = simdkernels.Stage1IndexBlocksMeta(
+			src, firstCount, 0, &stream, positions[:], &meta,
+		)
+		if stream.Bad {
+			return nil, tapeNumberScalar, false
+		}
+		if n >= validBitmapSampleBlocks*64 && !validBitmapSampleCommit(
+			int(meta.WsCount), int(meta.EmitCount), int(meta.InStrCount), int(meta.EscCount),
+		) {
+			return nil, indexPositionsFallbackNumberMode(src, positions[:firstWritten], &meta), false
+		}
+	}
+	entries, ok = buildIndexPositionsCommit(src, storage, fullBlocks, firstCount, firstWritten, &stream, &positions, &meta)
+	return entries, tapeNumberScalar, ok
+}
+
+//go:noinline
+func buildIndexPositionsCommit(
+	src []byte,
+	storage []IndexEntry,
+	fullBlocks, firstCount, firstWritten int,
+	stream *simdkernels.Stage1IndexStream,
+	positions *[simdkernels.Stage1ChunkBlocks*64 + 64]uint32,
+	meta *simdkernels.Stage1IndexMeta,
+) (entries []IndexEntry, ok bool) {
+	n := len(src)
+	full := storage[:cap(storage)]
+
 	var grammar simdkernels.Stage2IndexState
 	simdkernels.Stage2IndexReset(&grammar)
 	var slab [simdkernels.Stage2IndexSlabLen]uint64
-	var positions [simdkernels.Stage1ChunkBlocks*64 + 64]uint32
-	var meta simdkernels.Stage1IndexMeta
 	var recs [simdkernels.Stage1ChunkBlocks]simdkernels.Stage1Rec
 	escapeState := indexBitmapEscapeState{entry: -1}
 	utf8RunStart, utf8RunEnd := -1, 0
 	skipEscape := -1
-	fullBlocks := n / 64
 
 	consume := func(block, count, written int) bool {
 		var escapeBlocks uint32
@@ -56,51 +84,46 @@ func buildIndexPositions(src []byte, storage []IndexEntry) (entries []IndexEntry
 		}
 
 		simdkernels.Stage2IndexPositionsFused(
-			unsafe.SliceData(src), n, positions[:written], &slab, entBase, cap(storage), &grammar,
+			src, positions[:written], &slab, full, &grammar,
 		)
 		if grammar.Bad != 0 {
 			return false
 		}
-		if !indexBitmapFinish(full, grammar.EntryOff,
-			&recs, block*64, count, escapeBlocks, &escapeState) {
-			return false
+		if escapeBlocks != 0 || escapeState.seen {
+			if !indexBitmapFinish(full, grammar.EntryOff,
+				&recs, block*64, count, escapeBlocks, &escapeState) {
+				return false
+			}
 		}
 		return true
 	}
 
-	for block := 0; block < fullBlocks; block += simdkernels.Stage1ChunkBlocks {
+	if firstCount > 0 {
+		if meta.EmitCount >= 64 && meta.InStrCount > 6*meta.EmitCount {
+			grammar.ObjectStringFast = 1
+		}
+		if !consume(0, firstCount, firstWritten) {
+			return nil, false
+		}
+	}
+
+	for block := firstCount; block < fullBlocks; block += simdkernels.Stage1ChunkBlocks {
 		count := min(simdkernels.Stage1ChunkBlocks, fullBlocks-block)
-		meta.Sample = block == 0
+		meta.Sample = false
 		written := simdkernels.Stage1IndexBlocksMeta(
-			(*byte)(unsafe.Add(base, block*64)), count, uint32(block*64), &stream, positions[:], &meta,
+			src[block*64:], count, uint32(block*64), stream, positions[:], meta,
 		)
-		if stream.Bad {
-			return nil, false
-		}
-		if block == 0 && n >= validBitmapSampleBlocks*64 && !validBitmapSampleCommit(
-			int(meta.WsCount), int(meta.EmitCount), int(meta.InStrCount), int(meta.EscCount),
-		) {
-			return nil, false
-		}
-		if block == 0 {
-			if meta.EmitCount >= 64 && meta.InStrCount > 6*meta.EmitCount {
-				grammar.ObjectStringFast = 1
-			}
-		}
-		if !consume(block, count, written) {
+		if stream.Bad || !consume(block, count, written) {
 			return nil, false
 		}
 	}
 
 	if fullBlocks*64 != n {
-		var tail [64]byte
-		for i := range tail {
-			tail[i] = ' '
-		}
+		tail := spaceBlock64
 		copy(tail[:], src[fullBlocks*64:])
 		meta.Sample = false
 		written := simdkernels.Stage1IndexBlocksMeta(
-			&tail[0], 1, uint32(fullBlocks*64), &stream, positions[:], &meta,
+			tail[:], 1, uint32(fullBlocks*64), stream, positions[:], meta,
 		)
 		if stream.Bad || !consume(fullBlocks, 1, written) {
 			return nil, false
@@ -116,41 +139,23 @@ func buildIndexPositions(src []byte, storage []IndexEntry) (entries []IndexEntry
 	return full[:grammar.EntryOff/16], true
 }
 
-func indexFallbackNumberMode(src []byte) uint8 {
-	if len(src) < validBitmapSampleBlocks*64 {
-		return tapeNumberScalar
-	}
-	var stream simdkernels.Stage1IndexStream
-	var meta simdkernels.Stage1IndexMeta
-	meta.Sample = true
-	var positions [simdkernels.Stage1ChunkBlocks*64 + 64]uint32
-	written := simdkernels.Stage1IndexBlocksMeta(
-		unsafe.SliceData(src), validBitmapSampleBlocks, 0, &stream, positions[:], &meta,
-	)
-	if stream.Bad {
-		return tapeNumberScalar
-	}
-	return indexPositionsFallbackNumberMode(src, positions[:written], &meta)
-}
-
 func indexPositionsFallbackNumberMode(src []byte, positions []uint32, meta *simdkernels.Stage1IndexMeta) uint8 {
 	// Only inspect candidate starts when the sample is both dense and string
 	// rich. This excludes short-decimal numeric arrays before the probe loop.
 	if meta.EmitCount < 512 || meta.InStrCount < 512 {
 		return tapeNumberScalar
 	}
-	base := sliceBase(src)
 	numbers, long := 0, 0
 	for _, pos := range positions {
 		i := int(pos)
-		c := fastByteAt(base, i)
+		c := src[i]
 		if c == '-' {
 			i++
-		} else if !IsDigit(c) {
+		} else if !isDigit(c) {
 			continue
 		}
 		numbers++
-		if i+8 <= len(src) && nonDigitMask8(loadUint64LE(unsafe.Add(base, i))) == 0 {
+		if i+8 <= len(src) && nonDigitMask8(binary.LittleEndian.Uint64(src[i:i+8])) == 0 {
 			long++
 		}
 	}

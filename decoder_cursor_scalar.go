@@ -1,6 +1,7 @@
 package vibejson
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"reflect"
 	"strconv"
@@ -91,6 +92,7 @@ func (c *decoderCursor) String[T stringValue](dst *T) error {
 			c.i = end + 1
 			return nil
 		}
+		return c.stringSpecial(dst, end)
 	}
 	return c.stringSlow(dst)
 }
@@ -123,20 +125,33 @@ func (c *decoderCursor) stringSlow[T stringValue](dst *T) error {
 		c.i = end + 1
 		return nil
 	}
-	if c.flags&decoderZeroCopy != 0 {
-		// Reaching this branch means the clean ASCII scan stopped at a high
-		// byte, an escape, or invalid syntax. The validator can retain a valid
-		// unescaped Unicode span directly instead of reserving an owned arena
-		// that zero-copy decoding will never use.
-		if next, escaped, ok := scanJSONStringFastFrom(c.src, sliceBase(c.src), end); ok && !escaped {
-			text := byteview.String(c.src[start : next-1])
-			*dst = T(text)
-			c.i = next
+	return c.stringSpecial(dst, end)
+}
+
+// stringSpecial resumes after the clean ASCII prefix already scanned by String.
+// Valid unescaped Unicode follows the same ownership and reuse rules as ASCII;
+// escaped and malformed input remains the parser's responsibility.
+//
+//go:noinline
+func (c *decoderCursor) stringSpecial[T stringValue](dst *T, end int) error {
+	if end < len(c.src) && c.src[end] >= 0x80 {
+		unicodeStart := end
+		end = scanStringSyntax(c.src, end)
+		if end < len(c.src) && c.src[end] == '"' && validUTF8Fast(c.src[unicodeStart:end]) {
+			start := c.i + 1
+			if !c.reuseOwnedString(string(*dst), start, end) {
+				*dst = T(c.ownedString(start, end))
+			}
+			c.i = end + 1
 			return nil
 		}
 	}
-	end, decodedCapacity := rawJSONStringLayoutHint(c.src, c.i+1)
-	text, err := c.parseOwnedString(end, decodedCapacity)
+	// The scanned prefix has no escapes, so the layout hint would count
+	// exactly one output byte per source byte, even for malformed UTF-8.
+	// Resume sizing at the boundary; the parser still validates from c.i.
+	prefixCapacity := end - (c.i + 1)
+	end, decodedCapacity := rawJSONStringLayoutHint(c.src, end)
+	text, err := c.parseOwnedString(end, prefixCapacity+decodedCapacity)
 	if err != nil {
 		return err
 	}
@@ -193,38 +208,38 @@ func (c *decoderCursor) Int[T signedInteger](dst *T) error {
 		c.i += 4
 		return nil
 	}
+	src := c.src
 	start := c.i
 	if start >= n {
 		return c.genericExpected[T]("number")
 	}
-	source := numberSourceOf(c.src)
 	i := start
 	negative := false
-	if source.byteAt(i) == '-' {
+	if src[i] == '-' {
 		negative = true
 		i++
 		if i == n {
 			return c.err(start, "invalid number")
 		}
 	}
-	if !IsDigit(source.byteAt(i)) {
+	if !isDigit(src[i]) {
 		return c.genericExpected[T]("number")
 	}
-	width := numericBitSize[T]()
+	width := intBitSize[T]()
 	limit := uint64(1) << (width - 1)
 	if !negative {
 		limit--
 	}
 	cutoff, cutlim := limit/10, limit%10
 	value := uint64(0)
-	if source.byteAt(i) == '0' {
+	if src[i] == '0' {
 		i++
-		if i < n && IsDigit(source.byteAt(i)) {
+		if i < n && isDigit(src[i]) {
 			return c.err(start, "invalid leading zero in number")
 		}
 	} else {
 		if i+8 <= n {
-			word := loadUint64LE(source.PointerAt(i))
+			word := binary.LittleEndian.Uint64(src[i:])
 			if invalid := nonDigitMask8(word); invalid != 0 {
 				// One to seven digits ending at a proven non-digit: shift
 				// the digits to the top of the word, backfill ASCII zeros,
@@ -238,8 +253,8 @@ func (c *decoderCursor) Int[T signedInteger](dst *T) error {
 				if width <= 16 && value > limit {
 					return c.genericError[T](start, "integer overflow")
 				}
-			} else if i+16 <= n && all16Digits(source.PointerAt(i)) {
-				value = parse16Digits(source.PointerAt(i))
+			} else if i+16 <= n && all16Digits(src[i:i+16]) {
+				value = parse16Digits(src[i : i+16])
 				i += 16
 				if value > limit {
 					return c.genericError[T](start, "integer overflow")
@@ -252,8 +267,8 @@ func (c *decoderCursor) Int[T signedInteger](dst *T) error {
 				}
 			}
 		}
-		for i < n && IsDigit(source.byteAt(i)) {
-			digit := uint64(source.byteAt(i) - '0')
+		for i < n && isDigit(src[i]) {
+			digit := uint64(src[i] - '0')
 			if value > cutoff || value == cutoff && digit > cutlim {
 				return c.genericError[T](start, "integer overflow")
 			}
@@ -261,9 +276,9 @@ func (c *decoderCursor) Int[T signedInteger](dst *T) error {
 			i++
 		}
 	}
-	if i < n && (source.byteAt(i) == '.' || source.byteAt(i) == 'e' || source.byteAt(i) == 'E') {
-		if _, ok := scanNumberFast(source.PointerAt(0), len(c.src), start); !ok {
-			_, message := scanNumber(c.src, start)
+	if i < n && (src[i] == '.' || src[i] == 'e' || src[i] == 'E') {
+		if _, ok := scanNumberFast(src, start); !ok {
+			_, message := scanNumber(src, start)
 			return c.err(start, message)
 		}
 		return c.genericError[T](start, "fractional number cannot be stored in an integer")
@@ -279,9 +294,10 @@ func (c *decoderCursor) Int[T signedInteger](dst *T) error {
 
 // Uint decodes directly into any defined unsigned integer type.
 func (c *decoderCursor) Uint[T unsignedInteger](dst *T) error {
-	n := len(c.src)
-	if c.i < n && c.src[c.i] == 'n' {
-		if !literalNullAt(c.src, c.i) {
+	src := c.src
+	n := len(src)
+	if c.i < n && src[c.i] == 'n' {
+		if !literalNullAt(src, c.i) {
 			return c.err(c.i, "invalid literal")
 		}
 		if c.flags&decoderReplace != 0 {
@@ -294,11 +310,10 @@ func (c *decoderCursor) Uint[T unsignedInteger](dst *T) error {
 	if start >= n {
 		return c.genericExpected[T]("number")
 	}
-	source := numberSourceOf(c.src)
-	if !IsDigit(source.byteAt(start)) {
+	if !isDigit(src[start]) {
 		return c.genericExpected[T]("number")
 	}
-	width := numericBitSize[T]()
+	width := intBitSize[T]()
 	limit := ^uint64(0)
 	if width < 64 {
 		limit = uint64(1)<<width - 1
@@ -306,14 +321,14 @@ func (c *decoderCursor) Uint[T unsignedInteger](dst *T) error {
 	cutoff, cutlim := limit/10, limit%10
 	i := start
 	value := uint64(0)
-	if source.byteAt(i) == '0' {
+	if src[i] == '0' {
 		i++
-		if i < n && IsDigit(source.byteAt(i)) {
+		if i < n && isDigit(src[i]) {
 			return c.err(start, "invalid leading zero in number")
 		}
 	} else {
 		if i+8 <= n {
-			word := loadUint64LE(source.PointerAt(i))
+			word := binary.LittleEndian.Uint64(src[i:])
 			if invalid := nonDigitMask8(word); invalid != 0 {
 				// See Int: parse a short digit run in one step.
 				k := bits.TrailingZeros64(invalid) / 8
@@ -323,8 +338,8 @@ func (c *decoderCursor) Uint[T unsignedInteger](dst *T) error {
 				if width <= 16 && value > limit {
 					return c.genericError[T](start, "unsigned integer overflow")
 				}
-			} else if i+16 <= n && all16Digits(source.PointerAt(i)) {
-				value = parse16Digits(source.PointerAt(i))
+			} else if i+16 <= n && all16Digits(src[i:i+16]) {
+				value = parse16Digits(src[i : i+16])
 				i += 16
 				if value > limit {
 					return c.genericError[T](start, "unsigned integer overflow")
@@ -337,8 +352,8 @@ func (c *decoderCursor) Uint[T unsignedInteger](dst *T) error {
 				}
 			}
 		}
-		for i < n && IsDigit(source.byteAt(i)) {
-			digit := uint64(source.byteAt(i) - '0')
+		for i < n && isDigit(src[i]) {
+			digit := uint64(src[i] - '0')
 			if value > cutoff || value == cutoff && digit > cutlim {
 				return c.genericError[T](start, "unsigned integer overflow")
 			}
@@ -346,9 +361,9 @@ func (c *decoderCursor) Uint[T unsignedInteger](dst *T) error {
 			i++
 		}
 	}
-	if i < n && (source.byteAt(i) == '.' || source.byteAt(i) == 'e' || source.byteAt(i) == 'E') {
-		if _, ok := scanNumberFast(source.PointerAt(0), len(c.src), start); !ok {
-			_, message := scanNumber(c.src, start)
+	if i < n && (src[i] == '.' || src[i] == 'e' || src[i] == 'E') {
+		if _, ok := scanNumberFast(src, start); !ok {
+			_, message := scanNumber(src, start)
 			return c.err(start, message)
 		}
 		return c.genericError[T](start, "fractional number cannot be stored in an unsigned integer")
@@ -361,9 +376,8 @@ func (c *decoderCursor) Uint[T unsignedInteger](dst *T) error {
 // Float decodes directly into any defined float32 or float64 type.
 func (c *decoderCursor) Float[T floatValue](dst *T) error {
 	i := c.i
-	if i < len(c.src) && (c.src[i] == '-' || IsDigit(c.src[i])) {
-		source := numberSourceOf(c.src)
-		if value, end, ok := shortTypedFloatAt(source.PointerAt(0), len(c.src), i); ok {
+	if floatBitSize[T]() == 64 && i < len(c.src) && (c.src[i] == '-' || isDigit(c.src[i])) {
+		if value, end, ok := shortTypedFloatAt(c.src, i); ok {
 			*dst = T(value)
 			c.i = end
 			return nil
@@ -384,18 +398,17 @@ func (c *decoderCursor) floatSlow[T floatValue](dst *T) error {
 		c.i += 4
 		return nil
 	}
-	if c.i >= len(c.src) || (c.src[c.i] != '-' && !IsDigit(c.src[c.i])) {
+	if c.i >= len(c.src) || (c.src[c.i] != '-' && !isDigit(c.src[c.i])) {
 		return c.genericExpected[T]("number")
 	}
 	start := c.i
-	source := numberSourceOf(c.src)
-	bits := numericBitSize[T]()
+	bits := floatBitSize[T]()
 	if bits == 64 {
 		// scanTypedFloat64Number validates the digits and fast-paths the values
 		// that convert with one exact multiply. Its end and ok drive validation
 		// and cursor advance exactly as before, and on the inexact path it hands
 		// back the mantissa and exponent it already recovered.
-		end, value, exact, number, haveNumber, ok := scanTypedFloat64Number(source, len(c.src), start)
+		end, value, exact, number, haveNumber, ok := scanTypedFloat64Number(c.src, start)
 		if !ok {
 			_, message := scanNumber(c.src, start)
 			return c.err(start, message)
@@ -407,7 +420,7 @@ func (c *decoderCursor) floatSlow[T floatValue](dst *T) error {
 			// inputs it defers on. Only wide mantissas re-scan for truncation
 			// tracking.
 			if !haveNumber {
-				_, number, haveNumber = scanJSONNumber(source.PointerAt(0), len(c.src), start)
+				_, number, haveNumber = scanJSONNumber(c.src, start)
 				haveNumber = haveNumber && !number.truncated
 			}
 			if haveNumber {
@@ -417,7 +430,7 @@ func (c *decoderCursor) floatSlow[T floatValue](dst *T) error {
 					return nil
 				}
 			}
-			text := source.stringRange(start, end)
+			text := byteview.String(c.src[start:end])
 			var err error
 			value, err = strconv.ParseFloat(text, 64)
 			if err != nil {
@@ -428,12 +441,11 @@ func (c *decoderCursor) floatSlow[T floatValue](dst *T) error {
 		c.i = end
 		return nil
 	}
-	end, integer, negative, isInteger, ok := scanAnyNumberFast(source.PointerAt(0), len(c.src), start)
+	end, integer, negative, isInteger, ok := scanAnyNumberFast(c.src, start)
 	if !ok {
 		_, message := scanNumber(c.src, start)
 		return c.err(start, message)
 	}
-	text := source.stringRange(start, end)
 	var value float64
 	var err error
 	if isInteger && integer <= uint64(1)<<53 {
@@ -442,7 +454,7 @@ func (c *decoderCursor) floatSlow[T floatValue](dst *T) error {
 			value = -value
 		}
 	} else {
-		value, err = strconv.ParseFloat(text, 32)
+		value, err = strconv.ParseFloat(byteview.String(c.src[start:end]), 32)
 	}
 	if err != nil {
 		return c.genericError[T](start, "number out of range")
@@ -453,12 +465,11 @@ func (c *decoderCursor) floatSlow[T floatValue](dst *T) error {
 }
 
 func (c *decoderCursor) numberToken[T any]() (start, end int, err error) {
-	if c.i >= len(c.src) || (c.src[c.i] != '-' && !IsDigit(c.src[c.i])) {
+	if c.i >= len(c.src) || (c.src[c.i] != '-' && !isDigit(c.src[c.i])) {
 		return c.i, c.i, c.genericExpected[T]("number")
 	}
 	start = c.i
-	source := numberSourceOf(c.src)
-	end, ok := scanNumberFast(source.PointerAt(0), len(c.src), start)
+	end, ok := scanNumberFast(c.src, start)
 	if !ok {
 		_, msg := scanNumber(c.src, start)
 		return start, end, c.err(start, msg)

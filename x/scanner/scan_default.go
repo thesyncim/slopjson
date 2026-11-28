@@ -8,6 +8,10 @@ func scanStringSpecial(src []byte, i int) int {
 	return scanStringSpecialScalar(src, i)
 }
 
+func scanStringSpecialLong(src []byte, i int) int {
+	return scanStringSpecialScalar(src, i)
+}
+
 func scanStringSyntax(src []byte, i int) int {
 	return scanStringSyntaxScalar(src, i)
 }
@@ -33,15 +37,25 @@ func validUTF8NoLineSeparatorFast(src []byte) bool {
 }
 
 func copyStringPrefix(dst, src []byte) int {
-	end := scanStringSpecialScalar(src, 0)
-	copy(dst, src[:end])
-	return end
+	if len(dst) < len(src) {
+		return -1
+	}
+	dst = dst[:len(src)]
+	if slicesOverlap(dst, src) {
+		return -1
+	}
+	return copyStringPrefixSWAR(dst, src)
 }
 
 func copyHTMLStringPrefix(dst, src []byte) int {
-	end := scanEncodedHTMLSpecialScalar(src, 0)
-	copy(dst, src[:end])
-	return end
+	if len(dst) < len(src) {
+		return -1
+	}
+	dst = dst[:len(src)]
+	if slicesOverlap(dst, src) {
+		return -1
+	}
+	return copyHTMLStringPrefixSWAR(dst, src)
 }
 
 func currentInfo() Info {

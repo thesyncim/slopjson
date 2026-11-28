@@ -1,6 +1,8 @@
 package vibejson
 
 import (
+	"encoding/binary"
+	"reflect"
 	"unsafe"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -33,10 +35,15 @@ func (cursor *decoderCursor) decodeCompiledStructStructural(node *typedNode, dst
 			return err
 		}
 	}
-	if !cursor.structuralFirstValueGapOK() {
+	tape := &cursor.state.structural
+	if !(tape.index+1 < len(tape.positions) && int(tape.positions[tape.index+1]) == cursor.i) &&
+		!cursor.structuralFirstValueGapOK() {
 		return cursor.err(cursor.i, "unexpected colon after object opener")
 	}
 	if cursor.flags&decoderReplace != 0 {
+		if len(node.hopResets) != 0 {
+			cursor.prepareReplaceHops(node, dst)
+		}
 		if node.allSet == 0 && len(node.fields) > 0 {
 			resetTyped(node, dst)
 		}
@@ -111,18 +118,19 @@ func (cursor *decoderCursor) decodeCompiledStructStructuralExpected(node *typedN
 			}
 			fieldErr = cursor.stringStructural((*string)(fieldDst))
 		case typedOpInt64:
-			i := cursor.i
-			base := sliceBase(cursor.src)
+			src := cursor.src
+			i := uint(cursor.i)
+			n := uint(len(src))
 			end := i
 			value := uint64(0)
-			for end < len(cursor.src) && end-i < 9 && IsDigit(fastByteAt(base, end)) {
-				value = value*10 + uint64(fastByteAt(base, end)-'0')
+			for end < n && end-i < 9 && isDigit(src[end]) {
+				value = value*10 + uint64(src[end]-'0')
 				end++
 			}
-			if end != i && (fastByteAt(base, i) != '0' || end == i+1) &&
-				(end == len(cursor.src) || !IsDigit(fastByteAt(base, end))) {
+			if end != i && (src[i] != '0' || end == i+1) &&
+				(end == n || !isDigit(src[end])) {
 				*(*int64)(fieldDst) = int64(value)
-				cursor.i = end
+				cursor.i = int(end)
 			} else {
 				fieldErr = cursor.Int((*int64)(fieldDst))
 			}
@@ -156,25 +164,60 @@ func compiledStructuralFieldError(err error, field *typedField, retag bool) erro
 	return prependDecodePathField(err, field.name)
 }
 
-func (cursor *decoderCursor) decodeCompiledStructStructuralRecord(node *typedNode, dst unsafe.Pointer) error {
-	first := &node.fields[0]
-	if !cursor.matchFirstObjectFieldStructuralShape(first) {
-		return cursor.decodeCompiledStructStructuralSlow(node, dst, 0, true, 0)
+// matchRecordFieldKey checks one expected key (keyLen <= 7) at openPos using a
+// single window check so Go inlines it (cost <= 80) and BCE proves every load.
+func matchRecordFieldKey(src []byte, openPos, valPos uint, field *typedField, caseSensitive bool) bool {
+	if openPos+11 > uint(len(src)) {
+		return false
 	}
-	firstDst := unsafe.Add(dst, first.offset)
-	i := cursor.i
-	base := sliceBase(cursor.src)
+	w := src[openPos:]
+	klen := uint(field.keyLen)
+	gap := valPos - openPos - klen
+	mask := field.keyMask
+	if !caseSensitive {
+		mask &^= field.keyFold
+	}
+	return w[0] == '"' &&
+		(binary.LittleEndian.Uint64(w[1:])^field.key)&mask == 0 &&
+		(klen != 7 || w[9] == ':') &&
+		(gap == 3 || gap == 4 && w[3+klen] <= ' ')
+}
+
+func (cursor *decoderCursor) decodeCompiledStructStructuralRecord(node *typedNode, dst unsafe.Pointer) error {
 	tape := &cursor.state.structural
 	positions := tape.positions
 	token := tape.index
+	if uint(token) >= uint(len(positions)) {
+		return cursor.decodeCompiledStructStructuralSlow(node, dst, 0, true, 0)
+	}
+	pos := positions[token:]
+	src := cursor.src
+	n := len(src)
+	cleanStrings := !tape.nonASCII && !tape.escaped
+	zeroCopy := cursor.flags&decoderZeroCopy != 0
+	caseSensitive := cursor.CaseSensitive()
+
+	// Field 0: int64
+	first := &node.fields[0]
+	if len(pos) < 4 {
+		return cursor.decodeCompiledStructStructuralSlow(node, dst, 0, true, 0)
+	}
+	_ = pos[3]
+	if !tape.gapClean(src, cursor.i, int(pos[1])) || !matchRecordFieldKey(src, uint(pos[1]), uint(pos[3]), first, caseSensitive) {
+		return cursor.decodeCompiledStructStructuralSlow(node, dst, 0, true, 0)
+	}
+	i := int(pos[3])
+	token += 3
+	pos = pos[3:]
+	firstDst := unsafe.Add(dst, first.offset)
 	end := i
 	value := uint64(0)
 	fastInt := false
-	if uint(token+1) < uint(len(positions)) {
-		end = int(positions[token+1])
+	if len(pos) > 1 {
+		end = int(pos[1])
 		width := end - i
-		if uint(width-1) < 4 && i+4 <= len(cursor.src) {
-			word := loadUint32LE(unsafe.Add(base, i))
+		if uint(width-1) < 4 && uint(i) < uint(n) && len(src)-i >= 4 {
+			word := binary.LittleEndian.Uint32(src[i:])
 			d0 := uint32(byte(word)) - '0'
 			d1 := uint32(byte(word>>8)) - '0'
 			d2 := uint32(byte(word>>16)) - '0'
@@ -198,97 +241,217 @@ func (cursor *decoderCursor) decodeCompiledStructStructuralRecord(node *typedNod
 	if !fastInt {
 		end = i
 		value = 0
-		for end < len(cursor.src) && end-i < 9 && IsDigit(fastByteAt(base, end)) {
-			value = value*10 + uint64(fastByteAt(base, end)-'0')
+		for end < n && end-i < 9 && isDigit(src[end]) {
+			value = value*10 + uint64(src[end]-'0')
 			end++
 		}
-		fastInt = end != i && (fastByteAt(base, i) != '0' || end == i+1) &&
-			(end == len(cursor.src) || !IsDigit(fastByteAt(base, end)))
+		fastInt = end != i && (src[i] != '0' || end == i+1) &&
+			(end == n || !isDigit(src[end]))
 	}
-	var err error
 	if fastInt {
 		*(*int64)(firstDst) = int64(value)
-		cursor.i = end
+		i = end
 	} else {
-		err = cursor.Int((*int64)(firstDst))
-	}
-	if err != nil {
-		return compiledStructuralFieldError(err, first, true)
+		tape.index = token
+		cursor.i = i
+		if err := cursor.Int((*int64)(firstDst)); err != nil {
+			return compiledStructuralFieldError(err, first, true)
+		}
+		i = cursor.i
+		token = tape.index
+		pos = positions[token:]
 	}
 
+	// Field 1: bool
 	second := &node.fields[1]
-	if !cursor.matchNextObjectFieldStructuralShape(second) {
+	if len(pos) < 5 || uint(i) >= uint(n) || int(pos[1]) != i || src[i] != ',' {
+		tape.index = token
+		cursor.i = i
 		return cursor.decodeCompiledStructStructuralSlow(node, dst, 1, false, 0)
 	}
+	_ = pos[4]
+	if !tape.gapClean(src, i+1, int(pos[2])) || !matchRecordFieldKey(src, uint(pos[2]), uint(pos[4]), second, caseSensitive) {
+		tape.index = token
+		cursor.i = i
+		return cursor.decodeCompiledStructStructuralSlow(node, dst, 1, false, 0)
+	}
+	i = int(pos[4])
+	token += 4
+	pos = pos[4:]
 	secondDst := unsafe.Add(dst, second.offset)
-	i = cursor.i
-	if i < len(cursor.src) && cursor.src[i] == 't' && literalTrueAt(cursor.src, i) {
+	if len(src)-i >= 4 && src[i] == 't' && binary.LittleEndian.Uint32(src[i:]) == wordTrueLE {
 		*(*bool)(secondDst) = true
-		cursor.i = i + 4
-	} else if i < len(cursor.src) && cursor.src[i] == 'f' && literalFalseTailAt(cursor.src, i) {
+		i += 4
+	} else if len(src)-i >= 5 && src[i] == 'f' && binary.LittleEndian.Uint32(src[i+1:]) == wordAlseLE {
 		*(*bool)(secondDst) = false
-		cursor.i = i + 5
-	} else if err = cursor.Bool((*bool)(secondDst)); err != nil {
-		return compiledStructuralFieldError(err, second, true)
+		i += 5
+	} else {
+		tape.index = token
+		cursor.i = i
+		if err := cursor.Bool((*bool)(secondDst)); err != nil {
+			return compiledStructuralFieldError(err, second, true)
+		}
+		i = cursor.i
+		token = tape.index
+		pos = positions[token:]
 	}
 
-	// The checked tape entries below are in-range source positions; load their
-	// closing bytes directly rather than rechecking the source bound.
+	// Field 2: string
 	third := &node.fields[2]
-	if !cursor.matchNextObjectFieldStructuralShape(third) {
+	if len(pos) < 5 || uint(i) >= uint(n) || int(pos[1]) != i || src[i] != ',' {
+		tape.index = token
+		cursor.i = i
 		return cursor.decodeCompiledStructStructuralSlow(node, dst, 2, false, 0)
 	}
+	_ = pos[4]
+	if !tape.gapClean(src, i+1, int(pos[2])) || !matchRecordFieldKey(src, uint(pos[2]), uint(pos[4]), third, caseSensitive) {
+		tape.index = token
+		cursor.i = i
+		return cursor.decodeCompiledStructStructuralSlow(node, dst, 2, false, 0)
+	}
+	i = int(pos[4])
+	token += 4
+	pos = pos[4:]
 	thirdDst := unsafe.Add(dst, third.offset)
+	if i < n && src[i] == '"' && len(pos) > 1 {
+		strEnd := int(pos[1])
+		if (cleanStrings || cursor.structuralStringLocallyDirect(i+1, strEnd)) &&
+			uint(strEnd) < uint(n) && src[strEnd] == '"' {
+			token++
+			pos = pos[1:]
+			if zeroCopy {
+				*(*string)(thirdDst) = byteview.String(src[i+1 : strEnd])
+			} else if i+1 == strEnd {
+				*(*string)(thirdDst) = ""
+			} else {
+				need := strEnd - (i + 1)
+				if cap(cursor.strings)-len(cursor.strings) < need {
+					cursor.ensureStringArenaCapacity(need)
+				}
+				off := len(cursor.strings)
+				cursor.strings = append(cursor.strings, src[i+1:strEnd]...)
+				*(*string)(thirdDst) = ownedBytesString(cursor.strings[off:])
+			}
+			i = strEnd + 1
+			goto field3
+		}
+	}
+	tape.index = token
+	cursor.i = i
+	if err := cursor.stringStructural((*string)(thirdDst)); err != nil {
+		return compiledStructuralFieldError(err, third, true)
+	}
 	i = cursor.i
 	token = tape.index
-	fast := false
-	if i < len(cursor.src) && cursor.src[i] == '"' && uint(token+1) < uint(len(positions)) &&
-		int(positions[token]) == i {
-		end := int(positions[token+1])
-		if (!tape.nonASCII && !tape.escaped || cursor.structuralStringLocallyDirect(i+1, end)) &&
-			fastByteAt(base, end) == '"' && cursor.flags&decoderZeroCopy != 0 {
-			tape.index = token + 1
-			*(*string)(thirdDst) = byteview.String(cursor.src[i+1 : end])
-			cursor.i = end + 1
-			fast = true
-		}
-	}
-	if !fast {
-		if err := cursor.stringStructural((*string)(thirdDst)); err != nil {
-			return compiledStructuralFieldError(err, third, true)
-		}
-	}
+	pos = positions[token:]
 
+field3:
+	// Field 3: string
 	fourth := &node.fields[3]
-	if !cursor.matchNextObjectFieldStructuralShape(fourth) {
+	if len(pos) < 5 || uint(i) >= uint(n) || int(pos[1]) != i || src[i] != ',' {
+		tape.index = token
+		cursor.i = i
 		return cursor.decodeCompiledStructStructuralSlow(node, dst, 3, false, 0)
 	}
+	_ = pos[4]
+	if !tape.gapClean(src, i+1, int(pos[2])) || !matchRecordFieldKey(src, uint(pos[2]), uint(pos[4]), fourth, caseSensitive) {
+		tape.index = token
+		cursor.i = i
+		return cursor.decodeCompiledStructStructuralSlow(node, dst, 3, false, 0)
+	}
+	i = int(pos[4])
+	token += 4
+	pos = pos[4:]
 	fourthDst := unsafe.Add(dst, fourth.offset)
+	if i < n && src[i] == '"' && len(pos) > 1 {
+		strEnd := int(pos[1])
+		if (cleanStrings || cursor.structuralStringLocallyDirect(i+1, strEnd)) &&
+			uint(strEnd) < uint(n) && src[strEnd] == '"' {
+			token++
+			pos = pos[1:]
+			if zeroCopy {
+				*(*string)(fourthDst) = byteview.String(src[i+1 : strEnd])
+			} else if i+1 == strEnd {
+				*(*string)(fourthDst) = ""
+			} else {
+				need := strEnd - (i + 1)
+				if cap(cursor.strings)-len(cursor.strings) < need {
+					cursor.ensureStringArenaCapacity(need)
+				}
+				off := len(cursor.strings)
+				cursor.strings = append(cursor.strings, src[i+1:strEnd]...)
+				*(*string)(fourthDst) = ownedBytesString(cursor.strings[off:])
+			}
+			i = strEnd + 1
+			goto field4
+		}
+	}
+	tape.index = token
+	cursor.i = i
+	if err := cursor.stringStructural((*string)(fourthDst)); err != nil {
+		return compiledStructuralFieldError(err, fourth, true)
+	}
 	i = cursor.i
 	token = tape.index
-	fast = false
-	if i < len(cursor.src) && cursor.src[i] == '"' && uint(token+1) < uint(len(positions)) &&
-		int(positions[token]) == i {
-		end := int(positions[token+1])
-		if (!tape.nonASCII && !tape.escaped || cursor.structuralStringLocallyDirect(i+1, end)) &&
-			fastByteAt(base, end) == '"' && cursor.flags&decoderZeroCopy != 0 {
-			tape.index = token + 1
-			*(*string)(fourthDst) = byteview.String(cursor.src[i+1 : end])
-			cursor.i = end + 1
-			fast = true
-		}
-	}
-	if !fast {
-		if err := cursor.stringStructural((*string)(fourthDst)); err != nil {
-			return compiledStructuralFieldError(err, fourth, true)
-		}
-	}
+	pos = positions[token:]
 
+field4:
+	// Field 4: array
 	fifth := &node.fields[4]
-	if !cursor.matchNextObjectFieldStructuralShape(fifth) {
+	if len(pos) < 5 || uint(i) >= uint(n) || int(pos[1]) != i || src[i] != ',' {
+		tape.index = token
+		cursor.i = i
 		return cursor.decodeCompiledStructStructuralSlow(node, dst, 4, false, 0)
 	}
-	if err := cursor.decodeCompiledArrayStructural(fifth.node, unsafe.Add(dst, fifth.offset)); err != nil {
+	_ = pos[4]
+	valPos := int(pos[4])
+	if !tape.gapClean(src, i+1, int(pos[2])) || !matchRecordFieldKey(src, uint(pos[2]), uint(valPos), fifth, caseSensitive) {
+		tape.index = token
+		cursor.i = i
+		return cursor.decodeCompiledStructStructuralSlow(node, dst, 4, false, 0)
+	}
+	fifthDst := unsafe.Add(dst, fifth.offset)
+	if fifth.node.length == 3 && fifth.node.elem.op == typedOpFloat64 &&
+		uint(valPos) < uint(n) && src[valPos] == '[' && cursor.depth < cursor.maxDepth && len(pos) >= 12 {
+		_ = pos[11]
+		f0 := uint(pos[5])
+		c1 := uint(pos[6])
+		f1 := uint(pos[7])
+		c2 := uint(pos[8])
+		f2 := uint(pos[9])
+		arrClose := uint(pos[10])
+		objClose := uint(pos[11])
+		if objClose < uint(n) && f0 == uint(valPos)+1 &&
+			c1 < arrClose && c2 < arrClose && arrClose < objClose &&
+			src[c1] == ',' && src[c2] == ',' && src[arrClose] == ']' &&
+			tape.gapClean(src, int(c1)+1, int(f1)) && tape.gapClean(src, int(c2)+1, int(f2)) &&
+			arrClose+1 == objClose && src[objClose] == '}' {
+			v0, ok0 := parseCompactFloat64(src, f0, c1)
+			v1, ok1 := parseCompactFloat64(src, f1, c2)
+			v2, ok2 := parseCompactFloat64(src, f2, arrClose)
+			if ok0 && ok1 && ok2 {
+				values := (*[3]float64)(fifthDst)
+				values[0] = v0
+				values[1] = v1
+				values[2] = v2
+				tape.index = token + 11
+				cursor.i = int(objClose) + 1
+				cursor.depth--
+				return nil
+			}
+		}
+	}
+	tape.index = token + 4
+	cursor.i = valPos
+	if fifth.node.length == 3 && fifth.node.elem.op == typedOpFloat64 &&
+		valPos < n && src[valPos] == '[' && cursor.depth < cursor.maxDepth &&
+		(len(pos) > 5 && int(pos[5]) == valPos+1 || cursor.structuralFirstValueGapOK()) {
+		cursor.depth++
+		cursor.i = valPos + 1
+		if err := decodeCompiledFloat64Array3Structural(cursor, fifth.node, (*[3]float64)(fifthDst)); err != nil {
+			return compiledStructuralFieldError(err, fifth, false)
+		}
+	} else if err := cursor.decodeCompiledArrayStructural(fifth.node, fifthDst); err != nil {
 		return compiledStructuralFieldError(err, fifth, false)
 	}
 	if cursor.finishObjectStructural(false) {
@@ -307,9 +470,12 @@ func (cursor *decoderCursor) decodeCompiledStructStructuralSlow(node *typedNode,
 		var key string
 		var matched, ok bool
 		var err error
-		switch cursor.matchObjectFieldStructural(first, field) {
+		stepKey, status := cursor.matchObjectFieldStructural(first, field)
+		switch status {
 		case structuralFieldMatched:
 			matched, ok = true, true
+		case structuralFieldKey:
+			key, ok = stepKey, true
 		case structuralFieldEnd:
 			ok = false
 		default:
@@ -365,6 +531,78 @@ func (cursor *decoderCursor) decodeCompiledStructStructuralSlow(node *typedNode,
 			fieldBase = resolved
 		}
 		fieldDst := unsafe.Add(fieldBase, field.offset)
+		// Inline fast paths for common scalar fields (bool, int64, clean
+		// structural string) before the generated dispatch.
+		switch field.op {
+		case typedOpBool:
+			src := cursor.src
+			if i := uint(cursor.i); i+4 <= uint(len(src)) {
+				if binary.LittleEndian.Uint32(src[i:i+4]) == wordTrueLE {
+					*(*bool)(fieldDst) = true
+					cursor.i = int(i + 4)
+					continue
+				}
+				if i+5 <= uint(len(src)) && src[i] == 'f' && binary.LittleEndian.Uint32(src[i+1:i+5]) == wordAlseLE {
+					*(*bool)(fieldDst) = false
+					cursor.i = int(i + 5)
+					continue
+				}
+			}
+		case typedOpInt64:
+			src := cursor.src
+			n := uint(len(src))
+			if i := uint(cursor.i); i < n {
+				c0 := src[i]
+				if c0 == '0' {
+					if i+1 < n && (src[i+1] == ',' || src[i+1] == '}' || src[i+1] <= ' ') {
+						*(*int64)(fieldDst) = 0
+						cursor.i = int(i + 1)
+						continue
+					}
+				} else if c0 >= '1' && c0 <= '9' {
+					u := int64(c0 - '0')
+					j := i + 1
+					limit := i + 18
+					if limit > n {
+						limit = n
+					}
+					for j < limit {
+						d := src[j] - '0'
+						if d > 9 {
+							break
+						}
+						u = u*10 + int64(d)
+						j++
+					}
+					if j < n && (src[j] == ',' || src[j] == '}' || src[j] <= ' ') {
+						*(*int64)(fieldDst) = u
+						cursor.i = int(j)
+						continue
+					}
+				}
+			}
+		case typedOpString:
+			src := cursor.src
+			i := cursor.i
+			tape := &cursor.state.structural
+			token := tape.index
+			positions := tape.positions
+			if i < len(src) && src[i] == '"' && uint(token+1) < uint(len(positions)) && int(positions[token]) == i {
+				end := int(positions[token+1])
+				if end < len(src) && src[end] == '"' &&
+					(!tape.nonASCII && !tape.escaped || cursor.structuralStringLocallyDirect(i+1, end)) {
+					tape.index = token + 1
+					sDst := (*string)(fieldDst)
+					if cursor.flags&decoderZeroCopy != 0 {
+						*sDst = byteview.String(src[i+1 : end])
+					} else if !cursor.reuseOwnedString(*sDst, i+1, end) {
+						*sDst = cursor.ownedString(i+1, end)
+					}
+					cursor.i = end + 1
+					continue
+				}
+			}
+		}
 		var fieldErr error
 		switch field.op {
 		// BEGIN GENERATED TYPED STRUCTURAL FIELD DISPATCH
@@ -405,7 +643,7 @@ func (cursor *decoderCursor) decodeCompiledStructStructuralSlow(node *typedNode,
 		case typedOpMap:
 			fieldErr = cursor.decodeCompiledMap(fieldNode, fieldDst)
 		case typedOpAny:
-			fieldErr = cursor.decodeCompiledAny(fieldDst)
+			fieldErr = cursor.decodeCompiledAnyValue((*any)(fieldDst), false)
 		case typedOpBytes:
 			fieldErr = cursor.decodeCompiledBytes(fieldNode, fieldDst)
 		case typedOpQuoted:
@@ -420,7 +658,7 @@ func (cursor *decoderCursor) decodeCompiledStructStructuralSlow(node *typedNode,
 				fieldErr = cursor.decodeViaTextUnmarshaler(fieldNode, fieldDst)
 			}
 		case typedOpIface:
-			fieldErr = cursor.decodeCompiledIface(fieldNode, fieldDst)
+			fieldErr = cursor.decodeCompiledIfaceValue(fieldNode, reflect.NewAt(fieldNode.typ, fieldDst).Elem(), false)
 		// END GENERATED TYPED STRUCTURAL FIELD DISPATCH
 		default:
 			fieldErr = cursor.decodeCompiled(fieldNode, fieldDst)

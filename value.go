@@ -14,21 +14,16 @@ type Member struct {
 	Value Value
 }
 
-// valueRoot keeps source and index storage alive for derived Values.
-type valueRoot struct {
-	src     []byte
-	entries []IndexEntry
-}
-
 // Value is an immutable handle into a document returned by [Parse]. With
 // [Options.ZeroCopy], derived text aliases the unchanged source slice.
+// The embedded Node holds typed pointers into the noscan source and entry
+// backing arrays, keeping both alive without an extra heap root object.
 type Value struct {
 	node Node
-	root *valueRoot
 }
 
 func (v Value) with(node Node) Value {
-	return Value{node: node, root: v.root}
+	return Value{node: node}
 }
 
 // Kind returns the JSON kind of v.
@@ -47,10 +42,10 @@ func (v Value) Text() (string, bool) {
 		return "", false
 	}
 	if b, ok := v.node.StringBytes(); ok {
-		return OwnedBytesString(b), true
+		return ownedBytesString(b), true
 	}
 	out, _ := v.node.AppendText(nil)
-	return OwnedBytesString(out), true
+	return ownedBytesString(out), true
 }
 
 // NumberText returns the original JSON number spelling.
@@ -116,10 +111,10 @@ func (v Value) Object() ([]Member, bool) {
 
 func nodeKeyString(key Node) string {
 	if b, ok := key.StringBytes(); ok {
-		return OwnedBytesString(b)
+		return ownedBytesString(b)
 	}
 	out, _ := key.AppendText(nil)
-	return OwnedBytesString(out)
+	return ownedBytesString(out)
 }
 
 // Get returns the last object member with key.
@@ -193,7 +188,5 @@ func (v Value) String() string {
 }
 
 func newRootValue(src []byte, entries []IndexEntry) Value {
-	root := &valueRoot{src: src, entries: entries}
-	node := NodeFromEntries(src, entries)
-	return Value{node: node, root: root}
+	return Value{node: nodeFromEntries(src, entries)}
 }

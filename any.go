@@ -8,9 +8,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"math"
 	"math/bits"
 	"strconv"
-	"unsafe"
+
+	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibejson/x/scanner"
 )
 
 // unmarshalAny is the whole-document engine behind dynamic decoding: one
@@ -27,14 +30,13 @@ import (
 // DecoderOptions concern typed destinations and have nothing to act on in the
 // dynamic shapes.
 func unmarshalAny(src []byte, opts DecoderOptions) (any, error) {
+	if len(src) > 256 {
+		return unmarshalAnyLarge(src, opts)
+	}
 	p := parser{src: src, maxDepth: maxDepthOrDefault(opts.MaxDepth), zeroCopy: opts.ZeroCopy}
-	if !opts.ZeroCopy && hasOwnedAnyText(src, opts.UseNumber) {
+	if !opts.ZeroCopy {
 		if capacity := ownedAnyStringCapacity(src, opts.UseNumber); capacity != 0 {
-			headroom := stringArenaHeadroom
-			if len(src) <= 256 {
-				headroom = 0
-			}
-			p.strings = make([]byte, 0, capacity+headroom)
+			p.strings = make([]byte, 0, capacity)
 		}
 	}
 	p.skipSpace()
@@ -49,23 +51,32 @@ func unmarshalAny(src []byte, opts DecoderOptions) (any, error) {
 	return v, nil
 }
 
-// hasOwnedAnyText reports whether an owned dynamic decode can retain string
-// bytes. Non-empty JSON strings always do; numbers do only under UseNumber.
-// Literal-only documents can skip both the sizing pass and its arena.
-func hasOwnedAnyText(src []byte, useNumber bool) bool {
-	for i := 0; i < len(src); i++ {
-		if src[i] == '"' {
-			if i+1 < len(src) && src[i+1] != '"' {
-				return true
-			}
-			i++
-			continue
+//go:noinline
+func unmarshalAnyLarge(src []byte, opts DecoderOptions) (any, error) {
+	p := parser{src: src, maxDepth: maxDepthOrDefault(opts.MaxDepth), zeroCopy: opts.ZeroCopy}
+	var keyCache [64]string
+	var scalarCache anyScalarCache
+	p.scalarCache = &scalarCache
+	if !opts.ZeroCopy {
+		p.keyCache = &keyCache
+		// Skip a full-document pre-scan on large inputs; seed a bounded
+		// pointer-free arena and let p.arenaBlock() grow on demand.
+		capHint := len(src) / 4
+		if capHint > 16<<10 {
+			capHint = 16 << 10
 		}
-		if useNumber && (src[i] == '-' || IsDigit(src[i])) {
-			return true
-		}
+		p.strings = make([]byte, 0, capHint+stringArenaHeadroom)
 	}
-	return false
+	p.skipSpace()
+	v, err := p.parseAnyValue(0, opts.UseNumber)
+	if err != nil {
+		return nil, err
+	}
+	p.skipSpace()
+	if p.i != len(src) {
+		return nil, p.err(p.i, "unexpected data after top-level value")
+	}
+	return v, nil
 }
 
 // ownedAnyStringCapacity computes a reservation for retained dynamic strings.
@@ -74,11 +85,19 @@ func hasOwnedAnyText(src []byte, useNumber bool) bool {
 // syntax.
 func ownedAnyStringCapacity(src []byte, useNumber bool) int {
 	total := 0
+	keyTotal := 0
+	beforeStr := 0
+	strStart := 0
+	dedupeKeys := len(src) > 256
+	const keyBudget = 2048
+	// Mirror anyScalarCache's 32 slots with stack-only 64-bit fingerprints so
+	// repeated clean string values do not over-reserve dead arena slack.
+	var seenVal [32]uint64
 	fastStrings := useAnyDelimiterSearch(src)
 	for i := 0; i < len(src); {
 		escaped := false
 		if src[i] != '"' {
-			if useNumber && (src[i] == '-' || IsDigit(src[i])) {
+			if useNumber && (src[i] == '-' || isDigit(src[i])) {
 				start := i
 				for i < len(src) {
 					switch src[i] {
@@ -96,6 +115,8 @@ func ownedAnyStringCapacity(src []byte, useNumber bool) int {
 			continue
 		}
 		i++
+		strStart = i
+		beforeStr = total
 		for i < len(src) {
 			if fastStrings && !escaped {
 				// Skip long runs, then stay linear after the first escape.
@@ -109,7 +130,37 @@ func ownedAnyStringCapacity(src []byte, useNumber bool) int {
 			}
 			switch src[i] {
 			case '"':
+				strEnd := i
 				i++
+				if dedupeKeys && !escaped {
+					j := i
+					for j < len(src) && src[j] <= ' ' {
+						j++
+					}
+					if j < len(src) && src[j] == ':' {
+						strLen := total - beforeStr
+						if keyTotal >= keyBudget {
+							total = beforeStr
+						} else {
+							keyTotal += strLen
+						}
+					} else if strLen := strEnd - strStart; strLen > 0 && strLen <= 128 {
+						raw := src[strStart:strEnd]
+						slot := (uint(raw[0]) ^ uint(raw[strLen-1])*31 ^ uint(strLen)*17) & 31
+						fp := uint64(strLen)<<48 | uint64(raw[0])<<40 | uint64(raw[strLen>>1])<<32 | uint64(raw[strLen-1])<<24
+						if strLen >= 8 {
+							fp ^= binary.LittleEndian.Uint64(raw[:8]) ^ binary.LittleEndian.Uint64(raw[strLen-8:])
+						}
+						if fp == 0 {
+							fp = 1
+						}
+						if seenVal[slot] == fp {
+							total = beforeStr
+						} else {
+							seenVal[slot] = fp
+						}
+					}
+				}
 				goto nextToken
 			case '\\':
 				escaped = true
@@ -199,7 +250,7 @@ func (p *parser) parseAnyValue(depth int, useNumber bool) (any, error) {
 	case '{':
 		return p.parseAnyObject(depth+1, useNumber)
 	default:
-		if p.src[p.i] == '-' || IsDigit(p.src[p.i]) {
+		if p.src[p.i] == '-' || isDigit(p.src[p.i]) {
 			return p.parseAnyNumber(useNumber)
 		}
 		return nil, p.err(p.i, "unexpected byte while parsing value")
@@ -216,13 +267,12 @@ func (p *parser) parseAnyArray(depth int, useNumber bool) (any, error) {
 		p.i++
 		return boxedEmptyAnyValues, nil
 	}
-	if p.i < len(p.src) && (p.src[p.i] == '-' || IsDigit(p.src[p.i])) {
+	if p.i < len(p.src) && (p.src[p.i] == '-' || isDigit(p.src[p.i])) {
 		digitStart := p.i
 		if p.src[digitStart] == '-' {
 			digitStart++
 		}
-		source := numberSourceOf(p.src)
-		if digitStart <= len(p.src)-16 && IsDigit(source.byteAt(digitStart+15)) && all16Digits(source.PointerAt(digitStart)) {
+		if digitStart <= len(p.src)-16 && isDigit(p.src[digitStart+15]) && all16Digits(p.src[digitStart:digitStart+16]) {
 			return p.parseAnyNumberArray(depth, useNumber)
 		}
 	}
@@ -256,11 +306,18 @@ func (p *parser) parseAnyArrayValues(values []any, depth int, useNumber bool) (a
 			p.i += 5
 			v = boxedAnyBool(false)
 		case '"':
-			text, err := p.parseString()
-			if err != nil {
-				return nil, err
+			stringStart := p.i + 1
+			stringEnd := scanStringSpecial(p.src, stringStart)
+			if stringEnd < len(p.src) && p.src[stringEnd] == '"' {
+				p.i = stringEnd + 1
+				v = p.boxAnyCleanString(stringStart, stringEnd)
+			} else {
+				text, err := p.parseString()
+				if err != nil {
+					return nil, err
+				}
+				v = p.boxAnyString(text, false)
 			}
-			v = p.boxAnyString(text, false)
 		case '[':
 			v, err = p.parseAnyArray(depth+1, useNumber)
 			if err != nil {
@@ -272,7 +329,7 @@ func (p *parser) parseAnyArrayValues(values []any, depth int, useNumber bool) (a
 				return nil, err
 			}
 		default:
-			if p.src[p.i] != '-' && !IsDigit(p.src[p.i]) {
+			if p.src[p.i] != '-' && !isDigit(p.src[p.i]) {
 				return nil, p.err(p.i, "unexpected byte while parsing value")
 			}
 			if !useNumber && p.src[p.i] != '-' {
@@ -284,7 +341,7 @@ func (p *parser) parseAnyArrayValues(values []any, depth int, useNumber bool) (a
 					if limit > len(p.src) {
 						limit = len(p.src)
 					}
-					for end < limit && IsDigit(p.src[end]) {
+					for end < limit && isDigit(p.src[end]) {
 						n = n*10 + uint64(p.src[end]-'0')
 						end++
 					}
@@ -303,9 +360,9 @@ func (p *parser) parseAnyArrayValues(values []any, depth int, useNumber bool) (a
 					negative = true
 					start++
 				}
-				if start+2 < len(p.src) && IsDigit(p.src[start]) {
+				if start+2 < len(p.src) && isDigit(p.src[start]) {
 					end := start + 3
-					if p.src[start+1] == '.' && IsDigit(p.src[start+2]) &&
+					if p.src[start+1] == '.' && isDigit(p.src[start+2]) &&
 						(end == len(p.src) || isAnyNumberEnd(p.src[end])) {
 						n := float64(10*int(p.src[start]-'0')+int(p.src[start+2]-'0')) / 10
 						if negative {
@@ -317,7 +374,7 @@ func (p *parser) parseAnyArrayValues(values []any, depth int, useNumber bool) (a
 					}
 					if p.src[start+1] == 'e' || p.src[start+1] == 'E' {
 						exponent := int(p.src[start+2] - '0')
-						if IsDigit(p.src[start+2]) && exponent <= 15 &&
+						if isDigit(p.src[start+2]) && exponent <= 15 &&
 							(end == len(p.src) || isAnyNumberEnd(p.src[end])) {
 							n := float64(p.src[start]-'0') * anyPow10[exponent]
 							if negative {
@@ -354,14 +411,14 @@ func (p *parser) parseAnyArrayValues(values []any, depth int, useNumber bool) (a
 
 func (p *parser) parseAnyNumberArray(depth int, useNumber bool) (any, error) {
 	capacity := 4
-	source := numberSourceOf(p.src)
+	src := p.src
 	digitStart := p.i
-	if p.src[digitStart] == '-' {
+	if src[digitStart] == '-' {
 		digitStart++
 	}
-	if end := digitStart + 16; end <= len(p.src) && all16Digits(source.PointerAt(digitStart)) &&
-		(end == len(p.src) || isAnyArrayNumberEnd(source.byteAt(end))) {
-		if closing := bytes.IndexByte(p.src[end:], ']'); closing >= 0 {
+	if end := digitStart + 16; end <= len(src) && all16Digits(src[digitStart:end]) &&
+		(end == len(src) || isAnyArrayNumberEnd(src[end])) {
+		if closing := bytes.IndexByte(src[end:], ']'); closing >= 0 {
 			width := end - p.i
 			capacity = 2 + closing/(width+1)
 			if capacity < 4 {
@@ -378,17 +435,17 @@ func (p *parser) parseAnyNumberArray(depth int, useNumber bool) (any, error) {
 		fast := false
 		digitStart = p.i
 		negative := false
-		if p.src[digitStart] == '-' {
+		if src[digitStart] == '-' {
 			negative = true
 			digitStart++
 		}
 		// A sixteen-digit run starting with '0' always has a leading zero and
 		// must fall through to the checked scanner for rejection.
-		if !useNumber && digitStart <= len(p.src)-16 && source.byteAt(digitStart) != '0' &&
-			all16Digits(source.PointerAt(digitStart)) {
+		if !useNumber && digitStart <= len(src)-16 && src[digitStart] != '0' &&
+			all16Digits(src[digitStart:digitStart+16]) {
 			end := digitStart + 16
-			if end == len(p.src) || isAnyArrayNumberEnd(source.byteAt(end)) {
-				integer := parse16Digits(source.PointerAt(digitStart))
+			if end == len(src) || isAnyArrayNumberEnd(src[end]) {
+				integer := parse16Digits(src[digitStart:end])
 				if integer <= uint64(1)<<53 {
 					float := float64(integer)
 					if negative {
@@ -423,7 +480,7 @@ func (p *parser) parseAnyNumberArray(depth int, useNumber bool) (any, error) {
 			return nil, p.err(p.i, "expected comma or closing bracket in array")
 		}
 		p.skipSpace()
-		if p.i < len(p.src) && (p.src[p.i] == '-' || IsDigit(p.src[p.i])) {
+		if p.i < len(p.src) && (p.src[p.i] == '-' || isDigit(p.src[p.i])) {
 			continue
 		}
 		return p.parseAnyArrayValues(values, depth, useNumber)
@@ -469,10 +526,22 @@ func (p *parser) parseAnyObject(depth int, useNumber bool) (any, error) {
 		var key string
 		var err error
 		if keyStart+8 <= len(p.src) {
-			mask := stringSpecialMask(binary.LittleEndian.Uint64(p.src[keyStart:]))
+			word := binary.LittleEndian.Uint64(p.src[keyStart:])
+			mask := stringSpecialMask(word)
 			keyEnd := keyStart + bits.TrailingZeros64(mask)/8
 			if mask != 0 && p.src[keyEnd] == '"' {
-				key = p.string(keyStart, keyEnd)
+				if p.keyCache != nil {
+					raw := p.src[keyStart:keyEnd]
+					slot := ((word ^ (word >> 17)) + uint64(len(raw))*31) & 63
+					if cached := p.keyCache[slot]; len(cached) == len(raw) && cached == byteview.String(raw) {
+						key = cached
+					} else {
+						key = p.string(keyStart, keyEnd)
+						p.keyCache[slot] = key
+					}
+				} else {
+					key = p.string(keyStart, keyEnd)
+				}
 				p.i = keyEnd + 1
 			} else {
 				key, err = p.parseString()
@@ -517,17 +586,17 @@ func (p *parser) parseAnyObject(depth int, useNumber bool) (any, error) {
 		case '"':
 			stringStart := p.i + 1
 			stringEnd := scanStringSpecial(p.src, stringStart)
-			var text string
 			if stringEnd < len(p.src) && p.src[stringEnd] == '"' {
-				text = p.string(stringStart, stringEnd)
 				p.i = stringEnd + 1
+				value = p.boxAnyCleanString(stringStart, stringEnd)
 			} else {
+				var text string
 				text, err = p.parseString()
 				if err != nil {
 					return nil, err
 				}
+				value = p.boxAnyString(text, false)
 			}
-			value = p.boxAnyString(text, false)
 		case '[':
 			value, err = p.parseAnyArray(depth+1, useNumber)
 			if err != nil {
@@ -539,7 +608,7 @@ func (p *parser) parseAnyObject(depth int, useNumber bool) (any, error) {
 				return nil, err
 			}
 		default:
-			if p.src[p.i] != '-' && !IsDigit(p.src[p.i]) {
+			if p.src[p.i] != '-' && !isDigit(p.src[p.i]) {
 				return nil, p.err(p.i, "unexpected byte while parsing value")
 			}
 			if !useNumber && p.src[p.i] != '-' {
@@ -551,7 +620,7 @@ func (p *parser) parseAnyObject(depth int, useNumber bool) (any, error) {
 					if limit > len(p.src) {
 						limit = len(p.src)
 					}
-					for end < limit && IsDigit(p.src[end]) {
+					for end < limit && isDigit(p.src[end]) {
 						n = n*10 + uint64(p.src[end]-'0')
 						end++
 					}
@@ -587,10 +656,8 @@ func (p *parser) parseAnyObject(depth int, useNumber bool) (any, error) {
 
 func (p *parser) parseAnyNumber(useNumber bool) (any, error) {
 	start := p.i
-	source := numberSourceOf(p.src)
-	base := source.PointerAt(0)
 	if useNumber {
-		end, ok := scanNumberFast(base, len(p.src), start)
+		end, ok := scanNumberFast(p.src, start)
 		if !ok {
 			_, msg := scanNumber(p.src, start)
 			return nil, p.err(start, msg)
@@ -598,7 +665,7 @@ func (p *parser) parseAnyNumber(useNumber bool) (any, error) {
 		p.i = end
 		return p.boxAnyString(p.string(start, end), true), nil
 	}
-	end, integer, negative, isInteger, ok := scanAnyNumberFast(base, len(p.src), start)
+	end, integer, negative, isInteger, ok := scanAnyNumberFast(p.src, start)
 	if !ok {
 		_, msg := scanNumber(p.src, start)
 		return nil, p.err(start, msg)
@@ -611,15 +678,15 @@ func (p *parser) parseAnyNumber(useNumber bool) (any, error) {
 		}
 		return p.boxAnyFloat64(n), nil
 	}
-	if n, exact := exactJSONFloat64(base, start, end); exact {
+	if n, exact := exactJSONFloat64(p.src, start, end); exact {
 		return p.boxAnyFloat64(n), nil
 	}
-	if _, number, ok := scanJSONNumber(base, end, start); ok && !number.truncated {
+	if _, number, ok := scanJSONNumber(p.src[:end], start); ok && !number.truncated {
 		if n, ok := eiselLemire64(number.mantissa, number.exponent, number.negative); ok {
 			return p.boxAnyFloat64(n), nil
 		}
 	}
-	text := source.stringRange(start, end)
+	text := byteview.String(p.src[start:end])
 	n, err := strconv.ParseFloat(text, 64)
 	if err != nil {
 		return nil, p.err(start, "number out of range")
@@ -627,8 +694,9 @@ func (p *parser) parseAnyNumber(useNumber bool) (any, error) {
 	return p.boxAnyFloat64(n), nil
 }
 
-func scanAnyNumberFast(base unsafe.Pointer, n, i int) (end int, integer uint64, negative, isInteger, ok bool) {
-	if fastByteAt(base, i) == '-' {
+func scanAnyNumberFast(src []byte, i int) (end int, integer uint64, negative, isInteger, ok bool) {
+	n := len(src)
+	if src[i] == '-' {
 		negative = true
 		i++
 		if i >= n {
@@ -636,11 +704,11 @@ func scanAnyNumberFast(base unsafe.Pointer, n, i int) (end int, integer uint64, 
 		}
 	}
 	isInteger = true
-	if fastByteAt(base, i) == '0' {
+	if src[i] == '0' {
 		i++
-	} else if isOneNine(fastByteAt(base, i)) {
-		for ; i < n && IsDigit(fastByteAt(base, i)); i++ {
-			digit := uint64(fastByteAt(base, i) - '0')
+	} else if isOneNine(src[i]) {
+		for ; i < n && isDigit(src[i]); i++ {
+			digit := uint64(src[i] - '0')
 			if isInteger && integer <= (^uint64(0)-digit)/10 {
 				integer = integer*10 + digit
 			} else {
@@ -650,25 +718,25 @@ func scanAnyNumberFast(base unsafe.Pointer, n, i int) (end int, integer uint64, 
 	} else {
 		return i, 0, negative, false, false
 	}
-	if i < n && fastByteAt(base, i) == '.' {
+	if i < n && src[i] == '.' {
 		isInteger = false
 		i++
-		if i >= n || !IsDigit(fastByteAt(base, i)) {
+		if i >= n || !isDigit(src[i]) {
 			return i, 0, negative, false, false
 		}
-		for i++; i < n && IsDigit(fastByteAt(base, i)); i++ {
+		for i++; i < n && isDigit(src[i]); i++ {
 		}
 	}
-	if i < n && (fastByteAt(base, i) == 'e' || fastByteAt(base, i) == 'E') {
+	if i < n && (src[i] == 'e' || src[i] == 'E') {
 		isInteger = false
 		i++
-		if i < n && (fastByteAt(base, i) == '+' || fastByteAt(base, i) == '-') {
+		if i < n && (src[i] == '+' || src[i] == '-') {
 			i++
 		}
-		if i >= n || !IsDigit(fastByteAt(base, i)) {
+		if i >= n || !isDigit(src[i]) {
 			return i, 0, negative, false, false
 		}
-		for i++; i < n && IsDigit(fastByteAt(base, i)); i++ {
+		for i++; i < n && isDigit(src[i]); i++ {
 		}
 	}
 	return i, integer, negative, isInteger, true
@@ -688,6 +756,20 @@ var anyPow10 = [...]float64{
 // array.
 var boxedEmptyAnyValues any = []any{}
 
+var boxedEmptyString any = ""
+
+// boxedSmallFloat64 caches ordinary runtime-boxed float64 interface values for
+// common small non-negative integers [0, 1024]. Interface values holding
+// float64 are immutable and compared by value, so sharing them is unobservable
+// and eliminates heap allocations and GC pressure for common numeric fields.
+var boxedSmallFloat64 = func() [1025]any {
+	var table [1025]any
+	for i := range table {
+		table[i] = float64(i)
+	}
+	return table
+}()
+
 // anyValueArena uses ordinary Go backing arrays to amortize storage for small
 // nested arrays. Scalar interfaces are always constructed by ordinary Go
 // conversions so the compiler and runtime own their layout and lifetime.
@@ -704,13 +786,62 @@ func boxedAnyBool(v bool) any {
 // ordinary conversions. Keeping the construction sites centralized makes the
 // allocation contract easy to audit without assuming interface layout.
 
+// anyScalarCache is a stack-resident direct-mapped cache of ordinary Go boxed
+// immutable scalar values (string and float64) for large dynamic unmarshals.
+// Sharing boxed immutable scalars is unobservable and avoids repeated heap
+// interface boxing and duplicate string-arena copies.
+type anyScalarCache struct {
+	strs     [32]string
+	strBox   [32]any
+	floats   [16]uint64
+	floatBox [16]any
+}
+
 func (p *parser) boxAnyFloat64(v float64) any {
+	if v >= 0 && v <= 1024 {
+		if i := int(v); float64(i) == v && (v != 0 || !math.Signbit(v)) {
+			return boxedSmallFloat64[i]
+		}
+	}
+	if c := p.scalarCache; c != nil {
+		b := math.Float64bits(v)
+		slot := (b ^ (b >> 32) ^ (b >> 48)) & 15
+		if c.floatBox[slot] != nil && c.floats[slot] == b {
+			return c.floatBox[slot]
+		}
+		boxed := any(v)
+		c.floats[slot] = b
+		c.floatBox[slot] = boxed
+		return boxed
+	}
 	return v
+}
+
+func (p *parser) boxAnyCleanString(start, end int) any {
+	if start == end {
+		return boxedEmptyString
+	}
+	raw := p.src[start:end]
+	if c := p.scalarCache; c != nil && len(raw) <= 128 {
+		slot := (uint(raw[0]) ^ uint(raw[len(raw)-1])*31 ^ uint(len(raw))*17) & 31
+		if cached := c.strs[slot]; len(cached) == len(raw) && cached == byteview.String(raw) {
+			return c.strBox[slot]
+		}
+		text := p.string(start, end)
+		boxed := any(text)
+		c.strs[slot] = text
+		c.strBox[slot] = boxed
+		return boxed
+	}
+	return p.boxAnyString(p.string(start, end), false)
 }
 
 func (p *parser) boxAnyString(v string, number bool) any {
 	if number {
 		return json.Number(v)
+	}
+	if len(v) == 0 {
+		return boxedEmptyString
 	}
 	return v
 }
@@ -720,7 +851,7 @@ func (p *parser) boxAnySlice(v []any) any {
 }
 
 func (p *parser) makeAnyArrayValues(depth int) []any {
-	if p.anyArena == nil && len(p.src) <= 64 {
+	if p.anyArena.arrays == nil && len(p.src) <= 64 {
 		return make([]any, 0, 4)
 	}
 	if depth <= 2 && p.i < len(p.src) && p.src[p.i] == '{' {
@@ -731,9 +862,6 @@ func (p *parser) makeAnyArrayValues(depth int) []any {
 			}
 			return make([]any, 0, capacity)
 		}
-	}
-	if p.anyArena == nil {
-		p.anyArena = new(anyValueArena)
 	}
 	slot := p.anyArena.nextArray()
 	return slot[:0]
@@ -808,23 +936,22 @@ func useAnyDelimiterSearch(src []byte) bool {
 }
 
 func nextAnyStringDelimiter(src []byte) int {
-	quote := bytes.IndexByte(src, '"')
-	if quote < 0 {
-		return bytes.IndexByte(src, '\\')
+	if idx := scanner.IndexStringSyntax(src, 0); idx < len(src) {
+		return idx
 	}
-	if slash := bytes.IndexByte(src[:quote], '\\'); slash >= 0 {
-		return slash
-	}
-	return quote
+	return -1
 }
 
 func (a *anyValueArena) nextArray() *[4]any {
 	if a.arrayPos == len(a.arrays) {
-		// Start small so one short array in a large document does not retain a
-		// source-sized guess. Later fixed chunks cap unused tail storage while
-		// adding only a handful of allocations even to array-heavy documents.
+		// Grow smoothly (16 -> 64 -> 256) so medium documents do not retain a
+		// 16 KiB GC-scanned [][4]any slab for a handful of arrays, while large
+		// array-heavy documents still amortize allocations to a few chunks.
 		chunkSize := 16
-		if a.arrays != nil {
+		switch len(a.arrays) {
+		case 16:
+			chunkSize = 64
+		case 64, 256:
 			chunkSize = 256
 		}
 		a.arrays = make([][4]any, chunkSize)

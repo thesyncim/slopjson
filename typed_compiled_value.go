@@ -1,8 +1,10 @@
 package vibejson
 
 import (
+	"bytes"
 	"encoding"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"runtime"
@@ -28,7 +30,10 @@ func (cursor *decoderCursor) decodeCompiledPointer(node *typedNode, dst unsafe.P
 	}
 	pointer := *(*unsafe.Pointer)(dst)
 	if pointer == nil {
-		pointer = allocateTypedPointer(node, dst)
+		value := reflect.New(node.elem.typ)
+		pointer = value.UnsafePointer()
+		*(*unsafe.Pointer)(dst) = pointer
+		runtime.KeepAlive(value)
 	}
 	switch node.elem.kind {
 	case typedStruct:
@@ -38,7 +43,7 @@ func (cursor *decoderCursor) decodeCompiledPointer(node *typedNode, dst unsafe.P
 	case typedArray:
 		return cursor.decodeCompiledArray(node.elem, pointer)
 	case typedPointer:
-		return cursor.decodeCompiledPointer(node.elem, pointer)
+		return cursor.decodePointerChain(node.elem, pointer)
 	case typedMap:
 		return cursor.decodeCompiledMap(node.elem, pointer)
 	default:
@@ -50,13 +55,18 @@ func (cursor *decoderCursor) decodeCompiledPointer(node *typedNode, dst unsafe.P
 // a unique pointee, but detaches when another destination already claimed the
 // same address so a later field cannot overwrite an earlier decoded member.
 // Keeping this as a cold kind leaves default pointer dispatch unchanged.
-func (cursor *decoderCursor) decodeCompiledPointerReplace(node *typedNode, dst unsafe.Pointer) error {
+func (cursor *decoderCursor) decodeCompiledPointerReplace(node *typedNode, dst unsafe.Pointer, checkNull bool) error {
 	null := false
-	if !cursor.notNullFast() {
-		var err error
-		null, err = cursor.TryNull()
-		if err != nil {
-			return err
+	if checkNull {
+		if !cursor.notNullFast() {
+			var err error
+			null, err = cursor.TryNull()
+			if err != nil {
+				return err
+			}
+		}
+		if !null && node.elem.kind == typedPointerReplace && typedPointerChainCycle(node) {
+			return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "cyclic pointer chain in decode destination"}
 		}
 	}
 	tracked := cursor.state != nil && cursor.state.operation != nil &&
@@ -69,18 +79,33 @@ func (cursor *decoderCursor) decodeCompiledPointerReplace(node *typedNode, dst u
 	if null {
 		*(*unsafe.Pointer)(dst) = nil
 		if tracked {
-			cursor.refreshReplaceReference(node, dst)
+			reference, live := cursor.currentReplaceReference(node, dst)
+			cursor.storeReplaceReference(reference, live)
 		}
 		cursor.endReplaceScope(previousScope, scoped)
 		return nil
 	}
-	var pointer unsafe.Pointer
+	pointer := *(*unsafe.Pointer)(dst)
 	if tracked {
-		pointer = cursor.reuseTrackedReplacePointer(node, dst)
+		if pointer != nil {
+			reference, _ := cursor.currentReplaceReference(node, dst)
+			if cursor.replaceReferenceSeen(reference) {
+				pointer = nil
+			}
+		}
+		if pointer == nil {
+			value := reflect.New(node.elem.typ)
+			pointer = value.UnsafePointer()
+			*(*unsafe.Pointer)(dst) = pointer
+			runtime.KeepAlive(value)
+		}
 	} else {
-		pointer = *(*unsafe.Pointer)(dst)
 		aliasesDestination := cursor.flags&decoderReplaceWideDestination != 0
-		replaceDestination, replaceSpan := cursor.replaceDestinationRange()
+		var replaceDestination unsafe.Pointer
+		var replaceSpan uint32
+		if cursor.state != nil {
+			replaceDestination, replaceSpan = cursor.state.replaceDestination, cursor.state.replaceSpan
+		}
 		if pointer != nil && !aliasesDestination && replaceDestination != nil {
 			pointerStart := uintptr(pointer)
 			destinationStart := uintptr(replaceDestination)
@@ -91,7 +116,10 @@ func (cursor *decoderCursor) decodeCompiledPointerReplace(node *typedNode, dst u
 			}
 		}
 		if pointer == nil || aliasesDestination {
-			pointer = allocateTypedPointer(node, dst)
+			value := reflect.New(node.elem.typ)
+			pointer = value.UnsafePointer()
+			*(*unsafe.Pointer)(dst) = pointer
+			runtime.KeepAlive(value)
 		}
 	}
 	var err error
@@ -104,66 +132,19 @@ func (cursor *decoderCursor) decodeCompiledPointerReplace(node *typedNode, dst u
 		err = cursor.decodeCompiledArray(node.elem, pointer)
 	case typedPointer:
 		err = cursor.decodeCompiledPointer(node.elem, pointer)
+	case typedPointerReplace:
+		err = cursor.decodeCompiledPointerReplace(node.elem, pointer, false)
 	case typedMap:
 		err = cursor.decodeCompiledMap(node.elem, pointer)
 	default:
 		err = cursor.decodeCompiled(node.elem, pointer)
 	}
 	if err == nil && tracked {
-		cursor.refreshReplaceReference(node, dst)
+		reference, live := cursor.currentReplaceReference(node, dst)
+		cursor.storeReplaceReference(reference, live)
 	}
 	cursor.endReplaceScope(previousScope, scoped)
 	return err
-}
-
-func (cursor *decoderCursor) reuseDestinationPointer(node *typedNode, dst unsafe.Pointer) unsafe.Pointer {
-	pointer := *(*unsafe.Pointer)(dst)
-	if pointer != nil && !cursor.pointerAliasesDestination(pointer, node.elem.size) {
-		return pointer
-	}
-	return allocateTypedPointer(node, dst)
-}
-
-func (cursor *decoderCursor) reuseReplacePointer(node *typedNode, dst unsafe.Pointer) unsafe.Pointer {
-	if cursor.state == nil || cursor.state.operation == nil ||
-		cursor.state.operation.replace == nil {
-		return cursor.reuseDestinationPointer(node, dst)
-	}
-	return cursor.reuseTrackedReplacePointer(node, dst)
-}
-
-func (cursor *decoderCursor) reuseTrackedReplacePointer(node *typedNode, dst unsafe.Pointer) unsafe.Pointer {
-	pointer := *(*unsafe.Pointer)(dst)
-	if pointer != nil {
-		reference, _ := cursor.currentReplaceReference(node, dst)
-		if cursor.replaceReferenceSeen(reference) {
-			pointer = nil
-		}
-	}
-	if pointer == nil {
-		return allocateTypedPointer(node, dst)
-	}
-	return pointer
-}
-
-// detachReplaceAlias preserves capacity for the first slice or map that owns a
-// backing store, but detaches any later destination whose storage aliases it.
-// Without this, overlapping slice windows and shared maps let a later field
-// overwrite a value already decoded into an earlier field.
-func (cursor *decoderCursor) detachReplaceAlias(node *typedNode, dst unsafe.Pointer) {
-	tracked := cursor.state != nil && cursor.state.operation != nil &&
-		cursor.state.operation.replace != nil
-	replaceDestination, _ := cursor.replaceDestinationRange()
-	if !tracked && replaceDestination == nil {
-		return
-	}
-	reference, live := cursor.currentReplaceReference(node, dst)
-	if !live {
-		return
-	}
-	if cursor.replaceReferenceSeen(reference) {
-		reflect.NewAt(node.typ, dst).Elem().SetZero()
-	}
 }
 
 // decodeCompiledReferenceReplace keeps Replace-only scope maintenance out of
@@ -171,7 +152,17 @@ func (cursor *decoderCursor) detachReplaceAlias(node *typedNode, dst unsafe.Poin
 // Replace plan while ordinary compiled decoders retain a compact hot path.
 func (cursor *decoderCursor) decodeCompiledReferenceReplace(node *typedNode, dst unsafe.Pointer) error {
 	previousScope, scoped := cursor.beginReplaceScope(dst)
-	cursor.detachReplaceAlias(node, dst)
+	tracked := cursor.state != nil && cursor.state.operation != nil &&
+		cursor.state.operation.replace != nil
+	var replaceDestination unsafe.Pointer
+	if cursor.state != nil {
+		replaceDestination = cursor.state.replaceDestination
+	}
+	if tracked || replaceDestination != nil {
+		if reference, live := cursor.currentReplaceReference(node, dst); live && cursor.replaceReferenceSeen(reference) {
+			reflect.NewAt(node.typ, dst).Elem().SetZero()
+		}
+	}
 	var err error
 	switch node.kind {
 	case typedSliceReplace:
@@ -183,8 +174,10 @@ func (cursor *decoderCursor) decodeCompiledReferenceReplace(node *typedNode, dst
 	default:
 		err = &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "invalid Replace reference operation"}
 	}
-	if err == nil {
-		cursor.refreshReplaceReference(node, dst)
+	if err == nil && cursor.state != nil && cursor.state.operation != nil &&
+		cursor.state.operation.replace != nil {
+		reference, live := cursor.currentReplaceReference(node, dst)
+		cursor.storeReplaceReference(reference, live)
 	}
 	cursor.endReplaceScope(previousScope, scoped)
 	return err
@@ -236,15 +229,6 @@ func (cursor *decoderCursor) currentReplaceReference(node *typedNode, dst unsafe
 		return reference, false
 	}
 	return reference, true
-}
-
-func (cursor *decoderCursor) refreshReplaceReference(node *typedNode, dst unsafe.Pointer) {
-	if cursor.state == nil || cursor.state.operation == nil ||
-		cursor.state.operation.replace == nil {
-		return
-	}
-	reference, live := cursor.currentReplaceReference(node, dst)
-	cursor.storeReplaceReference(reference, live)
 }
 
 func (cursor *decoderCursor) storeReplaceReference(reference decoderReplaceReference, live bool) {
@@ -331,10 +315,10 @@ func (cursor *decoderCursor) pointerAliasesDestination(pointer unsafe.Pointer, s
 	if cursor.flags&decoderReplaceWideDestination != 0 {
 		return true
 	}
-	replaceDestination, replaceSpan := cursor.replaceDestinationRange()
-	if replaceDestination == nil {
+	if cursor.state == nil || cursor.state.replaceDestination == nil {
 		return false
 	}
+	replaceDestination, replaceSpan := cursor.state.replaceDestination, cursor.state.replaceSpan
 	// Both ranges belong to live Go objects, so neither can wrap the address
 	// space. Express overlap as unsigned distance in each direction: this avoids
 	// the four overflow-guarded endpoints used by the general reference tracker.
@@ -403,6 +387,14 @@ func (cursor *decoderCursor) clearTypedReplaceReferences(node *typedNode, dst un
 	case typedPointer, typedSlice, typedBytes, typedMap:
 		cursor.clearReplaceOwnerScope(dst)
 	case typedStruct:
+		for i := range node.hopResets {
+			reset := &node.hopResets[i]
+			hops := node.fieldHops[reset.path]
+			target := resolveResetHops(dst, hops[:reset.depth-1])
+			if target != nil {
+				cursor.clearReplaceOwnerScope(unsafe.Add(target, hops[reset.depth-1].offset))
+			}
+		}
 		for i := range node.fields {
 			field := &node.fields[i]
 			target := dst
@@ -545,30 +537,18 @@ func replaceMemoryRangesAlias(firstStart, firstSpan, secondStart, secondSpan uin
 	return firstStart < secondEnd && secondStart < firstEnd
 }
 
-func (cursor *decoderCursor) setReplaceDestination(ptr unsafe.Pointer, span uintptr) {
-	if cursor.state == nil {
-		cursor.state = new(decoderState)
-	}
-	cursor.state.replaceDestination = ptr
-	if span > uintptr(^uint32(0)) {
-		cursor.state.replaceSpan = ^uint32(0)
-		cursor.flags |= decoderReplaceWideDestination
-	} else {
-		cursor.state.replaceSpan = uint32(span)
-	}
-}
-
-func (cursor *decoderCursor) replaceDestinationRange() (unsafe.Pointer, uint32) {
-	if cursor.state == nil {
-		return nil, 0
-	}
-	return cursor.state.replaceDestination, cursor.state.replaceSpan
-}
+// inlineFastScratch is a read-only sentinel returned by takeInlineDecoder for
+// common concrete ",inline" maps in non-Replace mode so callers can track that
+// an inline entry was seen without allocating reflect boxes.
+var inlineFastScratch decoderMapScratch
 
 // takeInlineDecoder returns one key and element box for a run of unknown
 // members. Eligible compiled plans reuse cleared boxes across operations;
 // observable or recursively active boxes retain the one-call fallback.
 func (cursor *decoderCursor) takeInlineDecoder(inline *typedInlineMap) *decoderMapScratch {
+	if inline.mapFastKind != mapFastNone && cursor.flags&decoderReplace == 0 {
+		return &inlineFastScratch
+	}
 	if inline.decMapScratch != 0 && cursor.state != nil && cursor.state.operation != nil {
 		index := int(inline.decMapScratch - 1)
 		if index < len(cursor.state.operation.maps) {
@@ -601,13 +581,111 @@ func (cursor *decoderCursor) takeInlineDecoder(inline *typedInlineMap) *decoderM
 func (d *decoderMapScratch) decodeInlineEntry(cursor *decoderCursor, inline *typedInlineMap, structPtr unsafe.Pointer, key string) error {
 	key = cursor.ownedText(key)
 	mapDst := unsafe.Add(structPtr, inline.offset)
+	if d == &inlineFastScratch {
+		switch inline.mapFastKind {
+		case mapFastStringInt:
+			var val int
+			if err := cursor.Int(&val); err != nil {
+				return retagCompiledError(err, inline.elem.typ)
+			}
+			dst := (*map[string]int)(mapDst)
+			if *dst == nil {
+				*dst = make(map[string]int)
+			}
+			(*dst)[key] = val
+			return nil
+		case mapFastStringInt64:
+			var val int64
+			if err := cursor.Int(&val); err != nil {
+				return retagCompiledError(err, inline.elem.typ)
+			}
+			dst := (*map[string]int64)(mapDst)
+			if *dst == nil {
+				*dst = make(map[string]int64)
+			}
+			(*dst)[key] = val
+			return nil
+		case mapFastStringString:
+			var val string
+			if err := cursor.String(&val); err != nil {
+				return retagCompiledError(err, inline.elem.typ)
+			}
+			dst := (*map[string]string)(mapDst)
+			if *dst == nil {
+				*dst = make(map[string]string)
+			}
+			(*dst)[key] = val
+			return nil
+		case mapFastStringFloat64:
+			var val float64
+			if err := cursor.Float(&val); err != nil {
+				return retagCompiledError(err, inline.elem.typ)
+			}
+			dst := (*map[string]float64)(mapDst)
+			if *dst == nil {
+				*dst = make(map[string]float64)
+			}
+			(*dst)[key] = val
+			return nil
+		case mapFastStringBool:
+			var val bool
+			if err := cursor.Bool(&val); err != nil {
+				return retagCompiledError(err, inline.elem.typ)
+			}
+			dst := (*map[string]bool)(mapDst)
+			if *dst == nil {
+				*dst = make(map[string]bool)
+			}
+			(*dst)[key] = val
+			return nil
+		case mapFastStringAny:
+			var val any
+			if err := cursor.decodeCompiledAnyValue(&val, true); err != nil {
+				return err
+			}
+			dst := (*map[string]any)(mapDst)
+			if *dst == nil {
+				*dst = make(map[string]any)
+			}
+			(*dst)[key] = val
+			return nil
+		case mapFastStringRawMessage:
+			start := cursor.i
+			if err := cursor.Skip(); err != nil {
+				return err
+			}
+			raw := bytes.Clone(cursor.src[start:cursor.i])
+			dst := (*map[string]json.RawMessage)(mapDst)
+			if *dst == nil {
+				*dst = make(map[string]json.RawMessage)
+			}
+			(*dst)[key] = raw
+			return nil
+		}
+	}
 	previousScope, scoped := uint32(0), false
 	if cursor.flags&decoderReplace != 0 {
 		previousScope, scoped = cursor.beginReplaceScope(mapDst)
 	}
 	mapValue := reflect.NewAt(inline.mapType, mapDst).Elem()
-	if cursor.flags&decoderReplace != 0 && d.entries == 0 {
-		cursor.prepareInlineMapReplace(mapValue, mapDst)
+	if cursor.flags&decoderReplace != 0 && d.entries == 0 && !mapValue.IsNil() {
+		cleared := false
+		if cursor.state != nil && cursor.state.operation != nil &&
+			cursor.state.operation.replace != nil {
+			reference := decoderReplaceReference{
+				kind:  decoderReplaceMap,
+				owner: mapDst,
+				scope: cursor.state.operation.replace.currentScope,
+				ptr:   mapValue.UnsafePointer(),
+			}
+			if cursor.replaceReferenceSeen(reference) {
+				mapValue.SetZero()
+				cleared = true
+			}
+		}
+		if !cleared {
+			mapValue.Clear()
+		}
 	}
 	if mapValue.IsNil() {
 		mapValue.Set(reflect.MakeMap(inline.mapType))
@@ -638,58 +716,20 @@ func (d *decoderMapScratch) decodeInlineEntry(cursor *decoderCursor, inline *typ
 	}
 	d.key.SetString(key)
 	mapValue.SetMapIndex(d.key, d.element)
-	if cursor.flags&decoderReplace != 0 {
-		cursor.refreshInlineMapReference(mapValue, mapDst)
+	if cursor.flags&decoderReplace != 0 && cursor.state != nil &&
+		cursor.state.operation != nil && cursor.state.operation.replace != nil {
+		reference := decoderReplaceReference{
+			kind:  decoderReplaceMap,
+			owner: mapDst,
+			scope: cursor.state.operation.replace.currentScope,
+		}
+		if !mapValue.IsNil() {
+			reference.ptr = mapValue.UnsafePointer()
+		}
+		cursor.storeReplaceReference(reference, !mapValue.IsNil())
 	}
 	cursor.endReplaceScope(previousScope, scoped)
 	return nil
-}
-
-func (cursor *decoderCursor) prepareInlineMapReplace(mapValue reflect.Value, owner unsafe.Pointer) {
-	if mapValue.IsNil() {
-		return
-	}
-	if cursor.state != nil && cursor.state.operation != nil &&
-		cursor.state.operation.replace != nil {
-		reference := cursor.inlineMapReference(mapValue, owner)
-		if cursor.replaceReferenceSeen(reference) {
-			mapValue.SetZero()
-			return
-		}
-	}
-	mapValue.Clear()
-}
-
-func (cursor *decoderCursor) refreshInlineMapReference(mapValue reflect.Value, owner unsafe.Pointer) {
-	if cursor.state == nil || cursor.state.operation == nil ||
-		cursor.state.operation.replace == nil {
-		return
-	}
-	cursor.storeReplaceReference(cursor.inlineMapReference(mapValue, owner), !mapValue.IsNil())
-}
-
-func (cursor *decoderCursor) inlineMapReference(mapValue reflect.Value, owner unsafe.Pointer) decoderReplaceReference {
-	reference := decoderReplaceReference{kind: decoderReplaceMap, owner: owner}
-	if cursor.state != nil && cursor.state.operation != nil &&
-		cursor.state.operation.replace != nil {
-		reference.scope = cursor.state.operation.replace.currentScope
-	}
-	if !mapValue.IsNil() {
-		reference.ptr = mapValue.UnsafePointer()
-	}
-	return reference
-}
-
-func (cursor *decoderCursor) resetMissingInlineMap(node *typedNode, dst unsafe.Pointer, seen bool) {
-	if node.inlineMap == nil || seen {
-		return
-	}
-	mapDst := unsafe.Add(dst, node.inlineMap.offset)
-	if cursor.state != nil && cursor.state.operation != nil &&
-		cursor.state.operation.replace != nil {
-		cursor.clearReplaceOwnerScope(mapDst)
-	}
-	reflect.NewAt(node.inlineMap.mapType, mapDst).Elem().SetZero()
 }
 
 // decodeCompiledMap decodes a JSON object into a map with string keys. Like
@@ -698,6 +738,20 @@ func (cursor *decoderCursor) resetMissingInlineMap(node *typedNode, dst unsafe.P
 // element that is zeroed between entries, so nested slice capacity is never
 // shared between values.
 func (cursor *decoderCursor) decodeCompiledMap(node *typedNode, dst unsafe.Pointer) error {
+	switch node.mapFastKind {
+	case mapFastStringInt:
+		return cursor.decodeMapStringInt(node, (*map[string]int)(dst))
+	case mapFastStringInt64:
+		return cursor.decodeMapStringInt64(node, (*map[string]int64)(dst))
+	case mapFastStringString:
+		return cursor.decodeMapStringString(node, (*map[string]string)(dst))
+	case mapFastStringFloat64:
+		return cursor.decodeMapStringFloat64(node, (*map[string]float64)(dst))
+	case mapFastStringBool:
+		return cursor.decodeMapStringBool(node, (*map[string]bool)(dst))
+	case mapFastStringRawMessage:
+		return cursor.decodeMapStringRawMessage(node, (*map[string]json.RawMessage)(dst))
+	}
 	null := false
 	if !cursor.notNullFast() {
 		var err error
@@ -787,6 +841,259 @@ func (cursor *decoderCursor) decodeCompiledMap(node *typedNode, dst unsafe.Point
 	}
 }
 
+func (cursor *decoderCursor) decodeMapStringInt(node *typedNode, dst *map[string]int) error {
+	if !cursor.notNullFast() {
+		null, err := cursor.TryNull()
+		if err != nil {
+			return err
+		}
+		if null {
+			*dst = nil
+			return nil
+		}
+	}
+	if err := cursor.BeginObject(node.name); err != nil {
+		return err
+	}
+	m := *dst
+	if cursor.flags&decoderReplace != 0 && m != nil {
+		clear(m)
+	}
+	if m == nil {
+		m = make(map[string]int)
+		*dst = m
+	}
+	for first := true; ; first = false {
+		key, ok, err := cursor.NextObjectField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		var val int
+		if err := cursor.Int(&val); err != nil {
+			return prependDecodePathField(retagCompiledError(err, node.elem.typ), key)
+		}
+		if _, exists := m[key]; exists {
+			m[key] = val
+		} else {
+			m[cursor.ownedText(key)] = val
+		}
+	}
+}
+
+func (cursor *decoderCursor) decodeMapStringInt64(node *typedNode, dst *map[string]int64) error {
+	if !cursor.notNullFast() {
+		null, err := cursor.TryNull()
+		if err != nil {
+			return err
+		}
+		if null {
+			*dst = nil
+			return nil
+		}
+	}
+	if err := cursor.BeginObject(node.name); err != nil {
+		return err
+	}
+	m := *dst
+	if cursor.flags&decoderReplace != 0 && m != nil {
+		clear(m)
+	}
+	if m == nil {
+		m = make(map[string]int64)
+		*dst = m
+	}
+	for first := true; ; first = false {
+		key, ok, err := cursor.NextObjectField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		var val int64
+		if err := cursor.Int(&val); err != nil {
+			return prependDecodePathField(retagCompiledError(err, node.elem.typ), key)
+		}
+		if _, exists := m[key]; exists {
+			m[key] = val
+		} else {
+			m[cursor.ownedText(key)] = val
+		}
+	}
+}
+
+func (cursor *decoderCursor) decodeMapStringString(node *typedNode, dst *map[string]string) error {
+	if !cursor.notNullFast() {
+		null, err := cursor.TryNull()
+		if err != nil {
+			return err
+		}
+		if null {
+			*dst = nil
+			return nil
+		}
+	}
+	if err := cursor.BeginObject(node.name); err != nil {
+		return err
+	}
+	m := *dst
+	if cursor.flags&decoderReplace != 0 && m != nil {
+		clear(m)
+	}
+	if m == nil {
+		m = make(map[string]string)
+		*dst = m
+	}
+	for first := true; ; first = false {
+		key, ok, err := cursor.NextObjectField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		var val string
+		if err := cursor.String(&val); err != nil {
+			return prependDecodePathField(retagCompiledError(err, node.elem.typ), key)
+		}
+		if _, exists := m[key]; exists {
+			m[key] = val
+		} else {
+			m[cursor.ownedText(key)] = val
+		}
+	}
+}
+
+func (cursor *decoderCursor) decodeMapStringFloat64(node *typedNode, dst *map[string]float64) error {
+	if !cursor.notNullFast() {
+		null, err := cursor.TryNull()
+		if err != nil {
+			return err
+		}
+		if null {
+			*dst = nil
+			return nil
+		}
+	}
+	if err := cursor.BeginObject(node.name); err != nil {
+		return err
+	}
+	m := *dst
+	if cursor.flags&decoderReplace != 0 && m != nil {
+		clear(m)
+	}
+	if m == nil {
+		m = make(map[string]float64)
+		*dst = m
+	}
+	for first := true; ; first = false {
+		key, ok, err := cursor.NextObjectField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		var val float64
+		if err := cursor.Float(&val); err != nil {
+			return prependDecodePathField(retagCompiledError(err, node.elem.typ), key)
+		}
+		if _, exists := m[key]; exists {
+			m[key] = val
+		} else {
+			m[cursor.ownedText(key)] = val
+		}
+	}
+}
+
+func (cursor *decoderCursor) decodeMapStringBool(node *typedNode, dst *map[string]bool) error {
+	if !cursor.notNullFast() {
+		null, err := cursor.TryNull()
+		if err != nil {
+			return err
+		}
+		if null {
+			*dst = nil
+			return nil
+		}
+	}
+	if err := cursor.BeginObject(node.name); err != nil {
+		return err
+	}
+	m := *dst
+	if cursor.flags&decoderReplace != 0 && m != nil {
+		clear(m)
+	}
+	if m == nil {
+		m = make(map[string]bool)
+		*dst = m
+	}
+	for first := true; ; first = false {
+		key, ok, err := cursor.NextObjectField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		var val bool
+		if err := cursor.Bool(&val); err != nil {
+			return prependDecodePathField(retagCompiledError(err, node.elem.typ), key)
+		}
+		if _, exists := m[key]; exists {
+			m[key] = val
+		} else {
+			m[cursor.ownedText(key)] = val
+		}
+	}
+}
+
+func (cursor *decoderCursor) decodeMapStringRawMessage(node *typedNode, dst *map[string]json.RawMessage) error {
+	if !cursor.notNullFast() {
+		null, err := cursor.TryNull()
+		if err != nil {
+			return err
+		}
+		if null {
+			*dst = nil
+			return nil
+		}
+	}
+	if err := cursor.BeginObject(node.name); err != nil {
+		return err
+	}
+	m := *dst
+	if cursor.flags&decoderReplace != 0 && m != nil {
+		clear(m)
+	}
+	if m == nil {
+		m = make(map[string]json.RawMessage)
+		*dst = m
+	}
+	for first := true; ; first = false {
+		key, ok, err := cursor.NextObjectField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		start := cursor.i
+		if err := cursor.Skip(); err != nil {
+			return prependDecodePathField(err, key)
+		}
+		raw := bytes.Clone(cursor.src[start:cursor.i])
+		if _, exists := m[key]; exists {
+			m[key] = raw
+		} else {
+			m[cursor.ownedText(key)] = raw
+		}
+	}
+}
+
 // setMapKeyValue decodes a member name into the reused key box in place,
 // following encoding/json: text unmarshalers first, then string kinds, then
 // base-10 integers with range checks. The box is copied into the map by
@@ -833,13 +1140,13 @@ func anyDecodeMerges(existing any) bool {
 	return value.Kind() == reflect.Pointer && !value.IsNil()
 }
 
-// decodeCompiledAny decodes one JSON value into an empty interface using the
-// standard dynamic shapes: map[string]any, []any, string, float64 (or
+// decodeCompiledAnyValue decodes one JSON value into an empty interface using
+// the standard dynamic shapes: map[string]any, []any, string, float64 (or
 // json.Number under UseNumber), bool, and nil. Like encoding/json, an
 // interface already holding a non-nil pointer is decoded into rather than
 // replaced; anything else is replaced, and null clears the interface.
-func (cursor *decoderCursor) decodeCompiledAny(dst unsafe.Pointer) error {
-	if existing := *(*any)(dst); cursor.flags&decoderReplace == 0 && existing != nil {
+func (cursor *decoderCursor) decodeCompiledAnyValue(dst *any, inline bool) error {
+	if existing := *dst; cursor.flags&decoderReplace == 0 && existing != nil {
 		null := false
 		if !cursor.notNullFast() {
 			var err error
@@ -849,16 +1156,22 @@ func (cursor *decoderCursor) decodeCompiledAny(dst unsafe.Pointer) error {
 			}
 		}
 		if null {
-			*(*any)(dst) = nil
+			*dst = nil
 			return nil
 		}
 		existingValue := reflect.ValueOf(existing)
 		if existingValue.Kind() == reflect.Pointer && !existingValue.IsNil() {
-			inner, err := dynamicDecodeNode(existingValue.Type().Elem())
+			var inner *typedNode
+			var err error
+			if inline {
+				inner, err = dynamicDecodeInlineNode(existingValue.Type().Elem())
+			} else {
+				inner, err = dynamicDecodeNode(existingValue.Type().Elem())
+			}
 			if err != nil {
 				return &DecodeError{Offset: cursor.i, Type: existingValue.Type(), Reason: err.Error()}
 			}
-			return cursor.decodeCompiled(inner, existingValue.UnsafePointer())
+			return cursor.decodePointerChain(inner, existingValue.UnsafePointer())
 		}
 	}
 	p := cursor.slowParser()
@@ -872,45 +1185,7 @@ func (cursor *decoderCursor) decodeCompiledAny(dst unsafe.Pointer) error {
 	if err != nil {
 		return err
 	}
-	*(*any)(dst) = value
-	return nil
-}
-
-func (cursor *decoderCursor) decodeCompiledAnyInline(dst unsafe.Pointer) error {
-	if existing := *(*any)(dst); cursor.flags&decoderReplace == 0 && existing != nil {
-		null := false
-		if !cursor.notNullFast() {
-			var err error
-			null, err = cursor.TryNull()
-			if err != nil {
-				return err
-			}
-		}
-		if null {
-			*(*any)(dst) = nil
-			return nil
-		}
-		existingValue := reflect.ValueOf(existing)
-		if existingValue.Kind() == reflect.Pointer && !existingValue.IsNil() {
-			inner, err := dynamicDecodeInlineNode(existingValue.Type().Elem())
-			if err != nil {
-				return &DecodeError{Offset: cursor.i, Type: existingValue.Type(), Reason: err.Error()}
-			}
-			return cursor.decodeCompiled(inner, existingValue.UnsafePointer())
-		}
-	}
-	p := cursor.slowParser()
-	p.zeroCopy = cursor.flags&decoderZeroCopy != 0
-	p.skipSpace()
-	useNumber := cursor.flags&decoderUseNumber != 0
-	block := cursor.prepareOwnedParser(&p, useNumber)
-	value, err := p.parseAnyValue(int(cursor.depth), useNumber)
-	cursor.i = p.i
-	cursor.finishOwnedParser(&p, block)
-	if err != nil {
-		return err
-	}
-	*(*any)(dst) = value
+	*dst = value
 	return nil
 }
 
@@ -957,41 +1232,89 @@ func dynamicDecodeInlineNode(typ reflect.Type) (*typedNode, error) {
 	return cached.node, cached.err
 }
 
-// decodeCompiledIface decodes into a non-empty interface: null clears it,
-// and a held non-nil pointer is decoded into like encoding/json; any other
-// state cannot be decoded.
-func (cursor *decoderCursor) decodeCompiledIface(node *typedNode, dst unsafe.Pointer) error {
-	null := false
-	if !cursor.notNullFast() {
-		var err error
-		null, err = cursor.TryNull()
-		if err != nil {
-			return err
+// typedPointerChainCycle identifies pointer-only types that cannot reach a
+// value decoder. Even a nil destination of such a type would allocate forever
+// on non-null input. Containers and custom methods terminate this type walk.
+func typedPointerChainCycle(node *typedNode) bool {
+	slow, fast := node, node
+	for fast.kind == typedPointer || fast.kind == typedPointerReplace {
+		fast = fast.elem
+		if fast.kind != typedPointer && fast.kind != typedPointerReplace {
+			return false
+		}
+		fast = fast.elem
+		slow = slow.elem
+		if fast == slow {
+			return true
 		}
 	}
-	if null {
-		reflect.NewAt(node.typ, dst).Elem().SetZero()
-		return nil
-	}
-	value := reflect.NewAt(node.typ, dst).Elem()
-	if cursor.flags&decoderReplace != 0 {
-		value.SetZero()
-		return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "cannot decode into a non-empty interface"}
-	}
-	if !value.IsNil() {
-		concrete := value.Elem()
-		if concrete.Kind() == reflect.Pointer && !concrete.IsNil() {
-			inner, innerErr := dynamicDecodeNode(concrete.Type().Elem())
-			if innerErr != nil {
-				return &DecodeError{Offset: cursor.i, Type: concrete.Type(), Reason: innerErr.Error()}
-			}
-			return cursor.decodeCompiled(inner, concrete.UnsafePointer())
-		}
-	}
-	return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "cannot decode into a non-empty interface"}
+	return false
 }
 
-func (cursor *decoderCursor) decodeCompiledIfaceInline(node *typedNode, dst unsafe.Pointer) error {
+// decodePointerChain follows a pointer/interface chain without consuming
+// input. Brent's cycle check keeps this traversal iterative and uses constant
+// storage. A type-cycle check before each static pointer run also makes nil
+// allocation finite. Containers and custom methods retain their normal decode
+// paths; a cycle through either may consume input and is not a pointer cycle.
+func (cursor *decoderCursor) decodePointerChain(node *typedNode, dst unsafe.Pointer) error {
+	if typedPointerChainCycle(node) {
+		return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "cyclic pointer chain in decode destination"}
+	}
+	anchorType, anchorDst := node.typ, dst
+	span, distance := uint(1), uint(0)
+	for {
+		switch node.kind {
+		case typedPointer:
+			pointer := *(*unsafe.Pointer)(dst)
+			if pointer == nil {
+				value := reflect.New(node.elem.typ)
+				pointer = value.UnsafePointer()
+				*(*unsafe.Pointer)(dst) = pointer
+				runtime.KeepAlive(value)
+			}
+			node, dst = node.elem, pointer
+		case typedAny, typedAnyInline, typedIface, typedIfaceInline:
+			value := reflect.NewAt(node.typ, dst).Elem()
+			if value.IsNil() {
+				return cursor.decodeCompiled(node, dst)
+			}
+			concrete := value.Elem()
+			if concrete.Kind() != reflect.Pointer || concrete.IsNil() {
+				return cursor.decodeCompiled(node, dst)
+			}
+			var inner *typedNode
+			var err error
+			if node.kind == typedAnyInline || node.kind == typedIfaceInline {
+				inner, err = dynamicDecodeInlineNode(concrete.Type().Elem())
+			} else {
+				inner, err = dynamicDecodeNode(concrete.Type().Elem())
+			}
+			if err != nil {
+				return &DecodeError{Offset: cursor.i, Type: concrete.Type(), Reason: err.Error()}
+			}
+			node, dst = inner, concrete.UnsafePointer()
+			if typedPointerChainCycle(node) {
+				return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "cyclic pointer chain in decode destination"}
+			}
+		default:
+			return cursor.decodeCompiled(node, dst)
+		}
+		distance++
+		if node.typ == anchorType && dst == anchorDst {
+			return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "cyclic pointer chain in decode destination"}
+		}
+		if distance == span {
+			anchorType, anchorDst = node.typ, dst
+			span *= 2
+			distance = 0
+		}
+	}
+}
+
+// decodeCompiledIfaceValue decodes into a non-empty interface: null clears it,
+// and a held non-nil pointer is decoded into like encoding/json; any other
+// state cannot be decoded.
+func (cursor *decoderCursor) decodeCompiledIfaceValue(node *typedNode, value reflect.Value, inline bool) error {
 	null := false
 	if !cursor.notNullFast() {
 		var err error
@@ -1001,10 +1324,9 @@ func (cursor *decoderCursor) decodeCompiledIfaceInline(node *typedNode, dst unsa
 		}
 	}
 	if null {
-		reflect.NewAt(node.typ, dst).Elem().SetZero()
+		value.SetZero()
 		return nil
 	}
-	value := reflect.NewAt(node.typ, dst).Elem()
 	if cursor.flags&decoderReplace != 0 {
 		value.SetZero()
 		return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "cannot decode into a non-empty interface"}
@@ -1012,11 +1334,17 @@ func (cursor *decoderCursor) decodeCompiledIfaceInline(node *typedNode, dst unsa
 	if !value.IsNil() {
 		concrete := value.Elem()
 		if concrete.Kind() == reflect.Pointer && !concrete.IsNil() {
-			inner, innerErr := dynamicDecodeInlineNode(concrete.Type().Elem())
+			var inner *typedNode
+			var innerErr error
+			if inline {
+				inner, innerErr = dynamicDecodeInlineNode(concrete.Type().Elem())
+			} else {
+				inner, innerErr = dynamicDecodeNode(concrete.Type().Elem())
+			}
 			if innerErr != nil {
 				return &DecodeError{Offset: cursor.i, Type: concrete.Type(), Reason: innerErr.Error()}
 			}
-			return cursor.decodeCompiled(inner, concrete.UnsafePointer())
+			return cursor.decodePointerChain(inner, concrete.UnsafePointer())
 		}
 	}
 	return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "cannot decode into a non-empty interface"}
@@ -1043,7 +1371,8 @@ func (cursor *decoderCursor) decodeQuotedField(node *typedNode, dst unsafe.Point
 			}
 			resetTyped(node, dst)
 			if scoped {
-				cursor.refreshReplaceReference(node, dst)
+				reference, live := cursor.currentReplaceReference(node, dst)
+				cursor.storeReplaceReference(reference, live)
 				cursor.endReplaceScope(previousScope, true)
 			}
 		}
@@ -1072,7 +1401,109 @@ func (cursor *decoderCursor) decodeQuotedField(node *typedNode, dst unsafe.Point
 	}
 	switch scalar.kind {
 	case typedInt, typedUint, typedFloat:
-		return cursor.decodeQuotedNumber(node, scalar, dst, inner, i, cursor.flags&decoderReplace != 0)
+		// Store a string-tagged number with encoding/json's semantics: the
+		// quoted contents are handed to strconv verbatim, which accepts
+		// spellings strict JSON does not (leading zeros, explicit plus, and
+		// strconv's float forms).
+		replace := cursor.flags&decoderReplace != 0
+		text := byteview.String(inner)
+		if text == "null" {
+			if node.baseKind == typedPointer {
+				previousScope, scoped := uint32(0), false
+				if replace {
+					previousScope, scoped = cursor.beginReplaceScope(dst)
+				}
+				*(*unsafe.Pointer)(dst) = nil
+				if replace && cursor.state != nil && cursor.state.operation != nil &&
+					cursor.state.operation.replace != nil {
+					reference, live := cursor.currentReplaceReference(node, dst)
+					cursor.storeReplaceReference(reference, live)
+				}
+				cursor.endReplaceScope(previousScope, scoped)
+			} else if replace {
+				resetTyped(node, dst)
+			}
+			return nil
+		}
+		scalarDst := dst
+		previousScope, scoped := uint32(0), false
+		if node.baseKind == typedPointer {
+			if replace {
+				previousScope, scoped = cursor.beginReplaceScope(dst)
+			}
+			pointer := *(*unsafe.Pointer)(dst)
+			if replace {
+				if cursor.state != nil && cursor.state.operation != nil && cursor.state.operation.replace != nil {
+					if pointer != nil {
+						reference, _ := cursor.currentReplaceReference(node, dst)
+						if cursor.replaceReferenceSeen(reference) {
+							pointer = nil
+						}
+					}
+				} else if pointer != nil && cursor.pointerAliasesDestination(pointer, node.elem.size) {
+					pointer = nil
+				}
+			}
+			if pointer == nil {
+				value := reflect.New(node.elem.typ)
+				pointer = value.UnsafePointer()
+				*(*unsafe.Pointer)(dst) = pointer
+				runtime.KeepAlive(value)
+			}
+			scalarDst = pointer
+		}
+		switch scalar.kind {
+		case typedInt:
+			value, err := strconv.ParseInt(text, 10, int(scalar.bits))
+			if err != nil {
+				cursor.endReplaceScope(previousScope, scoped)
+				return &DecodeError{Offset: i, Type: node.typ, Reason: "cannot parse string-tagged integer " + strconv.Quote(text)}
+			}
+			switch scalar.bits {
+			case 8:
+				*(*int8)(scalarDst) = int8(value)
+			case 16:
+				*(*int16)(scalarDst) = int16(value)
+			case 32:
+				*(*int32)(scalarDst) = int32(value)
+			default:
+				*(*int64)(scalarDst) = value
+			}
+		case typedUint:
+			value, err := strconv.ParseUint(text, 10, int(scalar.bits))
+			if err != nil {
+				cursor.endReplaceScope(previousScope, scoped)
+				return &DecodeError{Offset: i, Type: node.typ, Reason: "cannot parse string-tagged integer " + strconv.Quote(text)}
+			}
+			switch scalar.bits {
+			case 8:
+				*(*uint8)(scalarDst) = uint8(value)
+			case 16:
+				*(*uint16)(scalarDst) = uint16(value)
+			case 32:
+				*(*uint32)(scalarDst) = uint32(value)
+			default:
+				*(*uint64)(scalarDst) = value
+			}
+		default:
+			value, err := strconv.ParseFloat(text, int(scalar.bits))
+			if err != nil {
+				cursor.endReplaceScope(previousScope, scoped)
+				return &DecodeError{Offset: i, Type: node.typ, Reason: "cannot parse string-tagged number " + strconv.Quote(text)}
+			}
+			if scalar.bits == 32 {
+				*(*float32)(scalarDst) = float32(value)
+			} else {
+				*(*float64)(scalarDst) = value
+			}
+		}
+		if replace && node.baseKind == typedPointer && cursor.state != nil &&
+			cursor.state.operation != nil && cursor.state.operation.replace != nil {
+			reference, live := cursor.currentReplaceReference(node, dst)
+			cursor.storeReplaceReference(reference, live)
+		}
+		cursor.endReplaceScope(previousScope, scoped)
+		return nil
 	}
 	if scalar.kind == typedString {
 		// The contents must themselves be a JSON string.
@@ -1084,6 +1515,8 @@ func (cursor *decoderCursor) decodeQuotedField(node *typedNode, dst unsafe.Point
 		switch typed := err.(type) {
 		case *DecodeError:
 			typed.Offset = i
+		case *decodePathError:
+			typed.cause.Offset = i
 		case *SyntaxError:
 			raw := cursor.src[i+1 : cursor.i-1]
 			offset := i + 1 + decodedJSONStringRawOffset(raw, typed.Offset)
@@ -1094,97 +1527,6 @@ func (cursor *decoderCursor) decodeQuotedField(node *typedNode, dst unsafe.Point
 	if sub.i != len(inner) {
 		return &DecodeError{Offset: i, Type: node.typ, Reason: "string-tagged field contains trailing data"}
 	}
-	return nil
-}
-
-// decodeQuotedNumber stores a string-tagged number with encoding/json's
-// semantics: the quoted contents are handed to strconv verbatim, which
-// accepts spellings strict JSON does not (leading zeros, an explicit plus,
-// and strconv's float forms).
-func (cursor *decoderCursor) decodeQuotedNumber(node, scalar *typedNode, dst unsafe.Pointer, inner []byte, offset int, replace bool) error {
-	text := byteview.String(inner)
-	if text == "null" {
-		// encoding/json treats a quoted null like the bare literal: value
-		// fields are left untouched and pointer fields are cleared.
-		if node.baseKind == typedPointer {
-			previousScope, scoped := uint32(0), false
-			if replace {
-				previousScope, scoped = cursor.beginReplaceScope(dst)
-			}
-			*(*unsafe.Pointer)(dst) = nil
-			if replace {
-				cursor.refreshReplaceReference(node, dst)
-			}
-			cursor.endReplaceScope(previousScope, scoped)
-		} else if replace {
-			resetTyped(node, dst)
-		}
-		return nil
-	}
-	scalarDst := dst
-	previousScope, scoped := uint32(0), false
-	if node.baseKind == typedPointer {
-		if replace {
-			previousScope, scoped = cursor.beginReplaceScope(dst)
-		}
-		pointer := *(*unsafe.Pointer)(dst)
-		if replace {
-			pointer = cursor.reuseReplacePointer(node, dst)
-		}
-		if pointer == nil {
-			pointer = allocateTypedPointer(node, dst)
-		}
-		scalarDst = pointer
-	}
-	switch scalar.kind {
-	case typedInt:
-		value, err := strconv.ParseInt(text, 10, int(scalar.bits))
-		if err != nil {
-			cursor.endReplaceScope(previousScope, scoped)
-			return &DecodeError{Offset: offset, Type: node.typ, Reason: "cannot parse string-tagged integer " + strconv.Quote(text)}
-		}
-		switch scalar.bits {
-		case 8:
-			*(*int8)(scalarDst) = int8(value)
-		case 16:
-			*(*int16)(scalarDst) = int16(value)
-		case 32:
-			*(*int32)(scalarDst) = int32(value)
-		default:
-			*(*int64)(scalarDst) = value
-		}
-	case typedUint:
-		value, err := strconv.ParseUint(text, 10, int(scalar.bits))
-		if err != nil {
-			cursor.endReplaceScope(previousScope, scoped)
-			return &DecodeError{Offset: offset, Type: node.typ, Reason: "cannot parse string-tagged integer " + strconv.Quote(text)}
-		}
-		switch scalar.bits {
-		case 8:
-			*(*uint8)(scalarDst) = uint8(value)
-		case 16:
-			*(*uint16)(scalarDst) = uint16(value)
-		case 32:
-			*(*uint32)(scalarDst) = uint32(value)
-		default:
-			*(*uint64)(scalarDst) = value
-		}
-	default:
-		value, err := strconv.ParseFloat(text, int(scalar.bits))
-		if err != nil {
-			cursor.endReplaceScope(previousScope, scoped)
-			return &DecodeError{Offset: offset, Type: node.typ, Reason: "cannot parse string-tagged number " + strconv.Quote(text)}
-		}
-		if scalar.bits == 32 {
-			*(*float32)(scalarDst) = float32(value)
-		} else {
-			*(*float64)(scalarDst) = value
-		}
-	}
-	if replace && node.baseKind == typedPointer {
-		cursor.refreshReplaceReference(node, dst)
-	}
-	cursor.endReplaceScope(previousScope, scoped)
 	return nil
 }
 
@@ -1211,7 +1553,7 @@ func (cursor *decoderCursor) decodeCompiledBytes(node *typedNode, dst unsafe.Poi
 		}
 		// encoding/json also decodes a byte slice from an array of
 		// integers, one element per byte.
-		return cursor.decodeBytesArray(node, dst)
+		return cursor.decodeBytesArray(node, value)
 	}
 	if i >= len(cursor.src) || cursor.src[i] != '"' {
 		return &DecodeError{Offset: i, Type: node.typ, Reason: "expected base64 string"}
@@ -1223,10 +1565,22 @@ func (cursor *decoderCursor) decodeCompiledBytes(node *typedNode, dst unsafe.Poi
 	decodedLen := base64.StdEncoding.DecodedLen(len(encoded))
 	buffer := value.Bytes()
 	if cap(buffer) < decodedLen {
-		buffer = make([]byte, decodedLen)
-	} else {
-		buffer = buffer[:decodedLen]
+		if n := len(encoded); n > 0 && encoded[n-1] == '=' {
+			n--
+			if n > 0 && encoded[n-1] == '=' {
+				n--
+			}
+			// AppendDecode uses this unpadded bound after trimming all trailing
+			// padding, even on malformed input. Trimming at most two bytes keeps
+			// our bound at least as large; the original bound can be tighter when
+			// the input contains CR/LF. Both bounds are safe for Decode's writes.
+			decodedLen = min(decodedLen, base64.RawStdEncoding.DecodedLen(n))
+		}
+		if cap(buffer) < decodedLen {
+			buffer = make([]byte, decodedLen)
+		}
 	}
+	buffer = buffer[:decodedLen]
 	if buffer == nil {
 		buffer = make([]byte, 0)
 	}
@@ -1241,11 +1595,10 @@ func (cursor *decoderCursor) decodeCompiledBytes(node *typedNode, dst unsafe.Poi
 // decodeBytesArray decodes the array form of []byte accepted by
 // encoding/json: a JSON array of integers, one per byte, reusing destination
 // capacity like every other slice decode.
-func (cursor *decoderCursor) decodeBytesArray(node *typedNode, dst unsafe.Pointer) error {
+func (cursor *decoderCursor) decodeBytesArray(node *typedNode, value reflect.Value) error {
 	if err := cursor.BeginArray(node.name); err != nil {
 		return err
 	}
-	value := reflect.NewAt(node.typ, dst).Elem()
 	buf := value.Bytes()
 	count := 0
 	for first := true; ; first = false {
@@ -1260,19 +1613,69 @@ func (cursor *decoderCursor) decodeBytesArray(node *typedNode, dst unsafe.Pointe
 			buf = append(buf, 0)
 		}
 		element := &buf[count]
-		var decodeErr error
-		decodeErr = cursor.Uint(element)
-		if decodeErr != nil {
+		if decodeErr := cursor.Uint(element); decodeErr != nil {
 			return retagCompiledError(decodeErr, node.typ)
 		}
 		count++
 	}
 	if count == 0 {
-		setTypedEmptySlice(node, dst)
+		if buf != nil && len(buf) == 0 && cap(buf) == 0 {
+			return nil
+		}
+		value.SetBytes(make([]byte, 0))
 		return nil
 	}
 	value.SetBytes(buf[:count])
 	return nil
+}
+
+// prepareReplaceHops claims existing embedded pointees before any field is
+// decoded or reset. Otherwise a normal pointer field can reuse one of these
+// objects and a later promoted-field write (including an absent-field reset)
+// would overwrite it. Distinct prefixes are visited once, outermost first.
+// Conflicting pointers become nil; resolving a present field allocates them,
+// while absent fields require no allocation.
+func (cursor *decoderCursor) prepareReplaceHops(node *typedNode, dst unsafe.Pointer) {
+	tracked := cursor.state != nil && cursor.state.operation != nil &&
+		cursor.state.operation.replace != nil
+nextHop:
+	for i := range node.hopResets {
+		reset := &node.hopResets[i]
+		hops := node.fieldHops[reset.path][:reset.depth]
+		target := dst
+		for j := range hops {
+			hop := &hops[j]
+			if hop.unexported {
+				// Ignored-field resets clear these pointers before decoding;
+				// a fresh destination cannot allocate through them.
+				continue nextHop
+			}
+			if j+1 < len(hops) {
+				target = *(*unsafe.Pointer)(unsafe.Add(target, hop.offset))
+				if target == nil {
+					continue nextHop
+				}
+			}
+		}
+		hop := &hops[len(hops)-1]
+		slot := unsafe.Add(target, hop.offset)
+		pointer := *(*unsafe.Pointer)(slot)
+		previous, scoped := cursor.beginReplaceScope(slot)
+		reference := decoderReplaceReference{
+			kind: decoderReplacePointer, owner: slot, ptr: pointer, span: hop.pointee.Size(),
+		}
+		if tracked {
+			reference.scope = cursor.state.operation.replace.currentScope
+		}
+		if pointer != nil && cursor.replaceReferenceSeen(reference) {
+			*(*unsafe.Pointer)(slot) = nil
+			reference.ptr = nil
+		}
+		if tracked {
+			cursor.storeReplaceReference(reference, reference.ptr != nil)
+		}
+		cursor.endReplaceScope(previous, scoped)
+	}
 }
 
 // resolveDecodeHops walks embedded pointer hops toward a flattened field,
@@ -1312,37 +1715,14 @@ func resolveResetHops(dst unsafe.Pointer, hops []typedFieldHop) unsafe.Pointer {
 	return dst
 }
 
-func allocateTypedPointer(node *typedNode, dst unsafe.Pointer) unsafe.Pointer {
-	value := reflect.New(node.elem.typ)
-	pointer := value.UnsafePointer()
-	*(*unsafe.Pointer)(dst) = pointer
-	runtime.KeepAlive(value)
-	return pointer
-}
-
-func setTypedEmptySlice(node *typedNode, dst unsafe.Pointer) {
-	slice := typedSliceAt(node.typ, dst)
-	if slice.len == 0 && slice.cap == 0 && !slice.isNil() {
-		// The destination already holds the non-nil len=cap=0 sentinel a
-		// fresh reflect.MakeSlice would install, so reused destinations
-		// decode empty arrays without manufacturing anything. Any other
-		// shape takes the fresh slice, preserving the isolation contract
-		// (TestTypedDecoderEmptySliceSentinelIsNonNilAndIsolated) and
-		// encoding/json's element-releasing replacement semantics.
-		return
-	}
-	slice.setEmpty()
-}
-
-func setTypedSliceZero(node *typedNode, dst unsafe.Pointer) {
-	slice := typedSliceAt(node.typ, dst)
-	slice.setZero()
-}
-
 func retagCompiledError(err error, typ reflect.Type) error {
-	if typed, ok := err.(*DecodeError); ok {
+	switch typed := err.(type) {
+	case *DecodeError:
 		typed.Type = typ
 		typed.TypeName = ""
+	case *decodePathError:
+		typed.cause.Type = typ
+		typed.cause.TypeName = ""
 	}
 	return err
 }

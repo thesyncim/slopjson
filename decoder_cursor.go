@@ -39,27 +39,30 @@ const (
 
 // decoderCursor is the concrete, interface-free parser used by compiled typed
 // decoders. Its generic scalar methods are specialized by destination width.
+// Pointer-bearing fields are grouped at the front to minimize GC ptrdata.
 type decoderCursor struct {
-	src      []byte
+	src []byte
+	// strings is the current pointer-free (noscan) owned-string slab.
+	strings []byte
+	// state carries uncommon per-decode storage.
+	state    *decoderState
 	i        int
 	maxDepth int32
 	depth    int32
 	flags    decoderFlags
 	// floatLong skips a short-form probe for uniformly long float arrays.
 	floatLong bool
-	// strings is the current owned-string block.
-	strings *decoderStringBlock
-	// state carries uncommon per-decode storage.
-	state *decoderState
 }
 
 // decoderState carries structural and Replace-mode state.
+// Pointer-bearing fields are grouped before the 512-byte pointer-free
+// stringWindows array so GC ptrdata is 24 bytes instead of 584 bytes.
 type decoderState struct {
-	structural         decoderStructuralTape
-	structuralActive   bool
 	operation          *decoderOperationState
 	replaceDestination unsafe.Pointer
+	structural         decoderStructuralTape
 	replaceSpan        uint32
+	structuralActive   bool
 }
 
 // newDecoderCursor starts decoding src with opts.
@@ -209,8 +212,8 @@ func (c *decoderCursor) NextObjectField(first bool) (key string, ok bool, err er
 		keyEnd = scanStringSpecial(c.src, keyStart)
 	}
 	// Check the closing quote and colon together.
-	if keyEnd+2 > len(c.src) ||
-		loadUint16LE(unsafe.Add(sliceBase(c.src), keyEnd)) != quoteColonLE {
+	if uint(keyEnd)+2 > uint(len(c.src)) ||
+		binary.LittleEndian.Uint16(c.src[keyEnd:]) != quoteColonLE {
 		return c.nextObjectFieldSlow(first)
 	}
 	key = byteview.String(c.src[keyStart:keyEnd])
@@ -467,14 +470,13 @@ func (c *decoderCursor) parseOwnedString(end, decodedCapacity int) (string, erro
 		decodedCapacity = end - start
 	}
 	c.ensureStringArenaCapacity(decodedCapacity + stringArenaHeadroom)
-	block := c.strings
+	buf := c.strings
 	p := c.slowParser()
-	p.strings = block.bytes()[:block.used:block.capacity]
+	p.strings = buf[:len(buf):cap(buf)]
 	text, err := p.parseString()
 	c.i = p.i
-	data := block.bytes()
-	if unsafe.SliceData(p.strings) == unsafe.SliceData(data) {
-		block.used = len(p.strings)
+	if cap(p.strings) > 0 && cap(buf) > 0 && &p.strings[:1][0] == &buf[:1][0] {
+		c.strings = p.strings
 	}
 	if err != nil {
 		return "", err
@@ -521,22 +523,38 @@ func (c *decoderCursor) stringStructuralSlow(dst *string) error {
 	return c.String(dst)
 }
 
-func shortTypedFloatAt(base unsafe.Pointer, n, start int) (value float64, end int, ok bool) {
+func shortTypedFloatAt(src []byte, start int) (value float64, end int, ok bool) {
+	n := len(src)
 	if uint(start) >= uint(n) {
 		return 0, start, false
 	}
 	negative := false
 	i := start
-	if fastByteAt(base, i) == '-' {
+	if src[i] == '-' {
 		negative = true
 		i++
 	}
-	if i >= n || !IsDigit(fastByteAt(base, i)) {
+	if i >= n || !isDigit(src[i]) {
 		return 0, start, false
 	}
-	value = float64(fastByteAt(base, i) - '0')
-	i++
-	if typedNumberEnd(base, n, i) {
+	var mantissa uint64
+	digits := 1
+	if src[i] == '0' {
+		i++
+	} else {
+		mantissa = uint64(src[i] - '0')
+		i++
+		for i < n && isDigit(src[i]) {
+			if digits >= 15 {
+				return 0, start, false
+			}
+			mantissa = mantissa*10 + uint64(src[i]-'0')
+			digits++
+			i++
+		}
+	}
+	if typedNumberEnd(src, i) {
+		value = float64(mantissa)
 		if negative {
 			value = -value
 		}
@@ -545,35 +563,48 @@ func shortTypedFloatAt(base unsafe.Pointer, n, start int) (value float64, end in
 	if i >= n {
 		return 0, start, false
 	}
-	switch fastByteAt(base, i) {
+	switch src[i] {
 	case '.':
 		i++
-		if i >= n || !IsDigit(fastByteAt(base, i)) {
+		if i >= n || !isDigit(src[i]) {
 			return 0, start, false
 		}
-		value += float64(fastByteAt(base, i)-'0') / 10
-		i++
+		frac := 0
+		for i < n && isDigit(src[i]) {
+			if digits >= 15 {
+				return 0, start, false
+			}
+			mantissa = mantissa*10 + uint64(src[i]-'0')
+			digits++
+			frac++
+			i++
+		}
+		if !typedNumberEnd(src, i) {
+			return 0, start, false
+		}
+		value = float64(mantissa) / anyPow10[frac]
 	case 'e', 'E':
 		i++
 		exponentNegative := false
-		if i < n && (fastByteAt(base, i) == '+' || fastByteAt(base, i) == '-') {
-			exponentNegative = fastByteAt(base, i) == '-'
+		if i < n && (src[i] == '+' || src[i] == '-') {
+			exponentNegative = src[i] == '-'
 			i++
 		}
-		if i >= n || !IsDigit(fastByteAt(base, i)) {
+		if i >= n || !isDigit(src[i]) {
 			return 0, start, false
 		}
-		exponent := int(fastByteAt(base, i) - '0')
+		exponent := int(src[i] - '0')
+		i++
+		if !typedNumberEnd(src, i) {
+			return 0, start, false
+		}
+		value = float64(mantissa)
 		if exponentNegative {
 			value /= anyPow10[exponent]
 		} else {
 			value *= anyPow10[exponent]
 		}
-		i++
 	default:
-		return 0, start, false
-	}
-	if !typedNumberEnd(base, n, i) {
 		return 0, start, false
 	}
 	if negative {
@@ -582,20 +613,36 @@ func shortTypedFloatAt(base unsafe.Pointer, n, start int) (value float64, end in
 	return value, i, true
 }
 
-func typedNumberEnd(base unsafe.Pointer, n, i int) bool {
-	if i == n {
+func typedNumberEnd(src []byte, i int) bool {
+	if i == len(src) {
 		return true
 	}
-	if uint(i) >= uint(n) {
+	if uint(i) >= uint(len(src)) {
 		return false
 	}
-	switch fastByteAt(base, i) {
+	switch src[i] {
 	case ',', ']', '}', ' ', '\n', '\r', '\t':
 		return true
 	default:
 		return false
 	}
 }
+
+// asciiSingleByteStrings caches all 128 single-byte ASCII strings in static
+// immutable storage so ownedString and ownedText never allocate an arena block
+// for 1-byte ASCII keys or values.
+var asciiSingleByteStrings = func() [128]string {
+	var table [128]string
+	var buf [128]byte
+	for i := range buf {
+		buf[i] = byte(i)
+	}
+	all := string(buf[:])
+	for i := range table {
+		table[i] = all[i : i+1]
+	}
+	return table
+}()
 
 // ownedString copies one source span into a compact result-owned string block.
 // Blocks are append-only and never recycled across Decode calls, so returned
@@ -604,15 +651,16 @@ func (c *decoderCursor) ownedString(start, end int) string {
 	if start == end {
 		return ""
 	}
+	if end-start == 1 && c.src[start] < 128 {
+		return asciiSingleByteStrings[c.src[start]]
+	}
 	if c.flags&decoderZeroCopy != 0 {
 		return byteview.String(c.src[start:end])
 	}
 	c.ensureStringArenaCapacity(end - start)
-	block := c.strings
-	offset := block.used
-	copy(block.bytes()[offset:], c.src[start:end])
-	block.used += end - start
-	return OwnedBytesString(block.bytes()[offset:block.used])
+	offset := len(c.strings)
+	c.strings = append(c.strings, c.src[start:end]...)
+	return ownedBytesString(c.strings[offset:])
 }
 
 // reuseOwnedString reports whether existing already contains the source span
@@ -640,6 +688,9 @@ func (c *decoderCursor) ownedText(text string) string {
 	if len(text) == 0 || c.flags&decoderZeroCopy != 0 {
 		return text
 	}
+	if len(text) == 1 && text[0] < 128 {
+		return asciiSingleByteStrings[text[0]]
+	}
 	source := uintptr(unsafe.Pointer(unsafe.SliceData(c.src)))
 	data := uintptr(unsafe.Pointer(unsafe.StringData(text)))
 	if data < source || data-source > uintptr(len(c.src)-len(text)) {
@@ -649,14 +700,7 @@ func (c *decoderCursor) ownedText(text string) string {
 }
 
 func (c *decoderCursor) skipSpace() {
-	if c.state != nil && c.state.structuralActive {
-		if uint(c.i) >= uint(len(c.src)) || !IsJSONWhitespace(c.src[c.i]) {
-			return
-		}
-		c.i = c.state.structural.position(c.i, len(c.src))
-		return
-	}
-	c.i = SkipSpace(c.src, c.i)
+	c.i = skipSpace(c.src, c.i)
 }
 
 func (c *decoderCursor) err(offset int, reason string) error {
@@ -672,16 +716,15 @@ func (c *decoderCursor) slowParser() parser {
 // pessimistically sealed while parsing: if the parser outgrows it, strings
 // already returned from the old block must never be overwritten.
 // finishOwnedParser restores the exact used prefix when no relocation occurred.
-func (c *decoderCursor) prepareOwnedParser(p *parser, useNumber bool) *decoderStringBlock {
+func (c *decoderCursor) prepareOwnedParser(p *parser, useNumber bool) []byte {
 	if p.zeroCopy || !anyValueMayRetainText(p.src, p.i, useNumber) || anyValueIsEmpty(p.src, p.i) {
 		return nil
 	}
 	c.ensureStringArenaCapacity(stringArenaHeadroom)
-	block := c.strings
-	data := block.bytes()
-	p.strings = data[:block.used:block.capacity]
-	block.used = block.capacity
-	return block
+	buf := c.strings
+	p.strings = buf[:len(buf):cap(buf)]
+	c.strings = buf[:cap(buf):cap(buf)]
+	return buf
 }
 
 func anyValueMayRetainText(src []byte, i int, useNumber bool) bool {
@@ -692,7 +735,7 @@ func anyValueMayRetainText(src []byte, i int, useNumber bool) bool {
 	case '"', '[', '{':
 		return true
 	default:
-		return useNumber && (src[i] == '-' || IsDigit(src[i]))
+		return useNumber && (src[i] == '-' || isDigit(src[i]))
 	}
 }
 
@@ -713,18 +756,17 @@ func anyValueIsEmpty(src []byte, i int) bool {
 	}
 	i++
 	if close != '"' {
-		i = SkipSpace(src, i)
+		i = skipSpace(src, i)
 	}
 	return i < len(src) && src[i] == close
 }
 
-func (c *decoderCursor) finishOwnedParser(p *parser, block *decoderStringBlock) {
-	if block == nil {
+func (c *decoderCursor) finishOwnedParser(p *parser, block []byte) {
+	if cap(block) == 0 || cap(p.strings) == 0 {
 		return
 	}
-	data := block.bytes()
-	if unsafe.SliceData(p.strings) == unsafe.SliceData(data) {
-		block.used = len(p.strings)
+	if &p.strings[:1][0] == &block[:1][0] {
+		c.strings = p.strings
 	}
 }
 
@@ -758,7 +800,7 @@ const (
 )
 
 func (c *decoderCursor) ensureStringArenaCapacity(need int) {
-	if c.strings == nil {
+	if cap(c.strings) == 0 {
 		capacity := stringArenaSeed
 		if capacity > len(c.src) {
 			capacity = len(c.src) + 1
@@ -769,13 +811,44 @@ func (c *decoderCursor) ensureStringArenaCapacity(need int) {
 		c.strings = newDecoderStringBlock(capacity)
 		return
 	}
-	if c.strings.capacity-c.strings.used >= need {
+	if cap(c.strings)-len(c.strings) >= need {
 		return
 	}
-	const ownedStringBlockCapacity = 16 << 10
-	capacity := ownedStringBlockCapacity
+	// Estimate remaining owned-string bytes from the empirical density observed
+	// so far (len(c.strings) bytes produced from c.i source bytes). This avoids
+	// repeated slab allocations and oversized power-of-two tail waste on large
+	// owned decodes while keeping small strings in huge padded inputs at 2 KiB.
+	const (
+		minOwnedStringBlockCapacity = 16 << 10
+		maxOwnedStringBlockCapacity = 256 << 10
+	)
+	capacity := cap(c.strings) * 2
+	if capacity < minOwnedStringBlockCapacity {
+		capacity = minOwnedStringBlockCapacity
+	}
+	if rem := len(c.src) - c.i; c.i > 0 && rem > 0 {
+		// Add ~12.5% headroom over the linear density estimate to absorb minor
+		// string-length growth (e.g. increasing numeric suffixes) in one slab.
+		est := int(int64(len(c.strings))*int64(rem)/int64(c.i))
+		est += est>>3 + stringArenaHeadroom
+		if est > capacity {
+			capacity = est
+		}
+		if maxCap := min(rem+stringArenaHeadroom, maxOwnedStringBlockCapacity); capacity > maxCap {
+			capacity = maxCap
+		}
+	} else if maxCap := min(len(c.src), maxOwnedStringBlockCapacity); capacity > maxCap {
+		capacity = maxCap
+	}
 	if minimum := need + stringArenaHeadroom; capacity < minimum {
 		capacity = minimum
+	}
+	if capacity > 32<<10 && capacity <= maxOwnedStringBlockCapacity {
+		// Round to 4 KiB page boundaries instead of power-of-two doubling to
+		// avoid large unused tails (e.g. 74 KiB -> 76 KiB instead of 128 KiB).
+		capacity = (capacity + (4<<10 - 1)) &^ (4<<10 - 1)
+		c.strings = make([]byte, 0, capacity)
+		return
 	}
 	c.strings = newDecoderStringBlock(capacity)
 }

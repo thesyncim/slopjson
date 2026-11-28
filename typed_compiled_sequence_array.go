@@ -1,6 +1,9 @@
 package vibejson
 
-import "unsafe"
+import (
+	"reflect"
+	"unsafe"
+)
 
 func (cursor *decoderCursor) decodeCompiledArray(node *typedNode, dst unsafe.Pointer) error {
 	replace := cursor.flags&decoderReplace != 0
@@ -33,29 +36,71 @@ func (cursor *decoderCursor) decodeCompiledArray(node *typedNode, dst unsafe.Poi
 			return err
 		}
 	}
-	var err error
-	if node.elem.kind == typedFloat {
+	switch node.elem.kind {
+	case typedFloat:
+		var err error
 		if node.elem.bits == 32 {
-			err = decodeCompiledFloatArray[float32](cursor, node, dst)
+			err = decodeCompiledFloatArray[float32](cursor, node, unsafe.Slice((*float32)(dst), node.length))
 		} else {
-			err = decodeCompiledFloatArray[float64](cursor, node, dst)
+			err = decodeCompiledFloatArray[float64](cursor, node, unsafe.Slice((*float64)(dst), node.length))
 		}
 		if err != nil {
 			return retagCompiledError(err, node.elem.typ)
 		}
 		return nil
+	case typedInt:
+		if node.elem.bits == 64 && node.elem.size == 8 {
+			return decodeCompiledInt64Array(cursor, node, unsafe.Slice((*int64)(dst), node.length))
+		}
+	case typedUint:
+		if node.elem.bits == 64 && node.elem.size == 8 {
+			return decodeCompiledUint64Array(cursor, node, unsafe.Slice((*uint64)(dst), node.length))
+		}
+		if node.elem.bits == 32 && node.elem.size == 4 {
+			return decodeCompiledUint32Array(cursor, node, unsafe.Slice((*uint32)(dst), node.length))
+		}
+	case typedBool:
+		if node.elem.size == 1 {
+			return decodeCompiledBoolArray(cursor, node, unsafe.Slice((*bool)(dst), node.length))
+		}
+	case typedString:
+		if node.elem.size == unsafe.Sizeof("") {
+			return decodeCompiledStringArray(cursor, node, unsafe.Slice((*string)(dst), node.length))
+		}
 	}
 	if node.decHasReceiver {
 		return cursor.decodeCompiledArrayReceivers(node, dst, replace)
 	}
 	for index, first := 0, true; ; index, first = index+1, false {
-		more, err := cursor.NextArrayElement(first)
+		var more bool
+		var err error
+		if !first {
+			src := cursor.src
+			if i := cursor.i; i < len(src) {
+				switch src[i] {
+				case ',':
+					if i+1 < len(src) && src[i+1] > ' ' {
+						cursor.i = i + 1
+						more = true
+						goto gotElem
+					}
+				case ']':
+					cursor.i = i + 1
+					cursor.depth--
+					goto gotElem
+				}
+			}
+		}
+		more, err = cursor.NextArrayElement(first)
+	gotElem:
 		if err != nil {
 			return err
 		}
 		if !more {
 			if !replace {
-				zeroTypedArrayTail(node, dst, index)
+				for tail := index; tail < node.length; tail++ {
+					resetTyped(node.elem, unsafe.Add(dst, uintptr(tail)*node.elem.size))
+				}
 			}
 			return nil
 		}
@@ -108,7 +153,7 @@ func (cursor *decoderCursor) decodeCompiledArray(node *typedNode, dst unsafe.Poi
 			case typedMap:
 				elementErr = cursor.decodeCompiledMap(node.elem, element)
 			case typedAny:
-				elementErr = cursor.decodeCompiledAny(element)
+				elementErr = cursor.decodeCompiledAnyValue((*any)(element), false)
 			case typedBytes:
 				elementErr = cursor.decodeCompiledBytes(node.elem, element)
 			case typedUnmarshalerJSON:
@@ -118,7 +163,7 @@ func (cursor *decoderCursor) decodeCompiledArray(node *typedNode, dst unsafe.Poi
 			case typedUnmarshalerSimd:
 				elementErr = cursor.decodeViaSimdHook(node.elem, element)
 			case typedIface:
-				elementErr = cursor.decodeCompiledIface(node.elem, element)
+				elementErr = cursor.decodeCompiledIfaceValue(node.elem, reflect.NewAt(node.elem.typ, element).Elem(), false)
 			default:
 				elementErr = cursor.decodeCompiled(node.elem, element)
 			}
@@ -148,7 +193,9 @@ func (cursor *decoderCursor) decodeCompiledArrayReceivers(node *typedNode, dst u
 		}
 		if !more {
 			if !replace {
-				zeroTypedArrayTail(node, dst, index)
+				for tail := index; tail < node.length; tail++ {
+					resetTyped(node.elem, unsafe.Add(dst, uintptr(tail)*node.elem.size))
+				}
 			}
 			return nil
 		}
@@ -208,11 +255,11 @@ func (cursor *decoderCursor) decodeCompiledArrayStructural(node *typedNode, dst 
 	var err error
 	if node.elem.kind == typedFloat {
 		if node.elem.bits == 32 {
-			err = decodeCompiledFloatArrayStructural[float32](cursor, node, dst)
+			err = decodeCompiledFloatArrayStructural[float32](cursor, node, unsafe.Slice((*float32)(dst), node.length))
 		} else if node.length == 3 {
-			err = decodeCompiledFloat64Array3Structural(cursor, node, dst)
+			err = decodeCompiledFloat64Array3Structural(cursor, node, (*[3]float64)(dst))
 		} else {
-			err = decodeCompiledFloat64ArrayStructural(cursor, node, dst)
+			err = decodeCompiledFloat64ArrayStructural(cursor, node, unsafe.Slice((*float64)(dst), node.length))
 		}
 		if err != nil {
 			return retagCompiledError(err, node.elem.typ)
@@ -243,7 +290,9 @@ func (cursor *decoderCursor) decodeCompiledArrayStructural(node *typedNode, dst 
 			}
 			if !more {
 				if !replace {
-					zeroTypedArrayTail(node, dst, index)
+					for tail := index; tail < node.length; tail++ {
+						resetTyped(node.elem, unsafe.Add(dst, uintptr(tail)*node.elem.size))
+					}
 				}
 				return nil
 			}
@@ -278,7 +327,9 @@ func (cursor *decoderCursor) decodeCompiledArrayStructural(node *typedNode, dst 
 		}
 		if !more {
 			if !replace {
-				zeroTypedArrayTail(node, dst, index)
+				for tail := index; tail < node.length; tail++ {
+					resetTyped(node.elem, unsafe.Add(dst, uintptr(tail)*node.elem.size))
+				}
 			}
 			return nil
 		}
@@ -325,7 +376,7 @@ func (cursor *decoderCursor) decodeCompiledArrayStructural(node *typedNode, dst 
 			case typedMap:
 				elementErr = cursor.decodeCompiledMap(node.elem, element)
 			case typedAny:
-				elementErr = cursor.decodeCompiledAny(element)
+				elementErr = cursor.decodeCompiledAnyValue((*any)(element), false)
 			case typedBytes:
 				elementErr = cursor.decodeCompiledBytes(node.elem, element)
 			case typedUnmarshalerJSON:
@@ -335,7 +386,7 @@ func (cursor *decoderCursor) decodeCompiledArrayStructural(node *typedNode, dst 
 			case typedUnmarshalerSimd:
 				elementErr = cursor.decodeViaSimdHook(node.elem, element)
 			case typedIface:
-				elementErr = cursor.decodeCompiledIface(node.elem, element)
+				elementErr = cursor.decodeCompiledIfaceValue(node.elem, reflect.NewAt(node.elem.typ, element).Elem(), false)
 			default:
 				elementErr = cursor.decodeCompiled(node.elem, element)
 			}

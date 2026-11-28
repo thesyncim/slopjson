@@ -1,12 +1,11 @@
 package vibejson
 
 import (
-	"unicode/utf16"
-	"unicode/utf8"
 	"unsafe"
 
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
 // Node is a lightweight cursor over an Index or Value. It borrows immutable
@@ -16,8 +15,8 @@ type Node struct {
 	Entry *IndexEntry
 }
 
-// NodeFromEntries constructs a root cursor when both backing stores are present.
-func NodeFromEntries(src []byte, entries []IndexEntry) Node {
+// nodeFromEntries constructs a root cursor when both backing stores are present.
+func nodeFromEntries(src []byte, entries []IndexEntry) Node {
 	if len(src) == 0 || len(entries) == 0 {
 		return Node{}
 	}
@@ -75,13 +74,13 @@ func (v Node) NumberText() (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return OwnedBytesString(b), true
+	return ownedBytesString(b), true
 }
 
 // IsInteger reports whether v has an integer spelling; it does not report range.
 func (v Node) IsInteger() bool {
-	// TapeFlagInt is used only by number entries.
-	return v.Valid() && v.Entry.Flags()&TapeFlagInt != 0
+	// tapeFlagInt is used only by number entries.
+	return v.Valid() && v.Entry.Flags()&tapeFlagInt != 0
 }
 
 // Int64 parses an integer value.
@@ -90,8 +89,8 @@ func (v Node) Int64() (int64, bool) {
 		return 0, false
 	}
 	e := v.Entry
-	if e.Flags()&TapeFlagInt != 0 {
-		return TapeInt64(v.Src, e.Start, e.End)
+	if e.Flags()&tapeFlagInt != 0 {
+		return tapeInt64(v.Src, e.Start, e.End)
 	}
 	// The tape flag excludes fractions and exponents without parsing.
 	return 0, false
@@ -104,16 +103,15 @@ func (v Node) Uint64() (uint64, bool) {
 		return 0, false
 	}
 	e := v.Entry
-	base := tapeSourceBase(v.Src)
-	if e.Flags()&TapeFlagInt == 0 || byteview.ByteAt(v.Src, uintptr(e.Start)) == '-' {
+	if e.Flags()&tapeFlagInt == 0 || byteview.ByteAt(v.Src, uintptr(e.Start)) == '-' {
 		return 0, false
 	}
-	return tapeUint64(base, int(e.Start), int(e.End))
+	return tapeUint64(byteview.SliceRange(v.Src, 0, e.End), int(e.Start), int(e.End))
 }
 
 // tapeUint64 parses a validated non-negative integer in [start, end).
-func tapeUint64(base unsafe.Pointer, start, end int) (uint64, bool) {
-	if value, ok := parseTapeDigitsUint64(base, start, end); ok {
+func tapeUint64(src []byte, start, end int) (uint64, bool) {
+	if value, ok := parseTapeDigitsUint64(src, start, end); ok {
 		return value, true
 	}
 	// The 20-digit case needs an explicit overflow check.
@@ -121,8 +119,8 @@ func tapeUint64(base unsafe.Pointer, start, end int) (uint64, bool) {
 		return 0, false
 	}
 	value := uint64(0)
-	for i := start; i < end; i++ {
-		digit := uint64(fastByteAt(base, i) - '0')
+	for _, c := range src[start:end] {
+		digit := uint64(c - '0')
 		if value > (^uint64(0)-digit)/10 {
 			return 0, false
 		}
@@ -131,15 +129,15 @@ func tapeUint64(base unsafe.Pointer, start, end int) (uint64, bool) {
 	return value, true
 }
 
-// TapeInt64 parses a tape-classified integer and reports overflow.
-func TapeInt64(src *byte, start, end uint32) (int64, bool) {
-	base := tapeSourceBase(src)
+// tapeInt64 parses a tape-classified integer and reports overflow.
+func tapeInt64(src *byte, start, end uint32) (int64, bool) {
+	buf := byteview.SliceRange(src, 0, end)
 	i := int(start)
-	negative := fastByteAt(base, i) == '-'
+	negative := buf[i] == '-'
 	if negative {
 		i++
 	}
-	value, ok := parseTapeDigitsUint64(base, i, int(end))
+	value, ok := parseTapeDigitsUint64(buf, i, int(end))
 	if !ok {
 		return 0, false
 	}
@@ -161,15 +159,15 @@ func (v Node) Float64() (float64, bool) {
 		return 0, false
 	}
 	e := v.Entry
-	if e.Flags()&TapeFlagInt != 0 {
+	buf := byteview.SliceRange(v.Src, 0, e.End)
+	if e.Flags()&tapeFlagInt != 0 {
 		// Plain integers can use the exact digit path.
-		base := tapeSourceBase(v.Src)
 		i := int(e.Start)
-		negative := fastByteAt(base, i) == '-'
+		negative := buf[i] == '-'
 		if negative {
 			i++
 		}
-		if value, ok := parseTapeDigitsUint64(base, i, int(e.End)); ok {
+		if value, ok := parseTapeDigitsUint64(buf, i, int(e.End)); ok {
 			f := float64(value)
 			if negative {
 				f = -f
@@ -178,7 +176,7 @@ func (v Node) Float64() (float64, bool) {
 		}
 	}
 	// Fractions, exponents, and wide integers use the shared float parser.
-	return tapeFloat64(tapeSourceBase(v.Src), int(e.Start), int(e.End))
+	return tapeFloat64(buf, int(e.Start), int(e.End))
 }
 
 // StringBytes returns an unescaped string as a source alias. Escaped strings
@@ -188,7 +186,7 @@ func (v Node) StringBytes() ([]byte, bool) {
 		return nil, false
 	}
 	e := v.Entry
-	if e.Flags()&TapeFlagEscaped != 0 {
+	if e.Flags()&tapeFlagEscaped != 0 {
 		return nil, false
 	}
 	return byteview.SliceRange(v.Src, e.Start+1, e.End-1), true
@@ -203,7 +201,7 @@ func (v Node) AppendText(dst []byte) ([]byte, bool) {
 	}
 	e := v.Entry
 	raw := byteview.SliceRange(v.Src, e.Start+1, e.End-1)
-	if e.Flags()&TapeFlagEscaped == 0 {
+	if e.Flags()&tapeFlagEscaped == 0 {
 		return append(dst, raw...), true
 	}
 	return appendDecodedJSONStringTrusted(dst, raw), true
@@ -233,11 +231,11 @@ func (v Node) Index(index int) (Node, bool) {
 	}
 	if v.Entry.Next == uint32(count)+1 {
 		// Flat arrays use a fixed stride.
-		return Node{Src: v.Src, Entry: EntryAt(v.Entry, uintptr(index)+1)}, true
+		return Node{Src: v.Src, Entry: entryAt(v.Entry, uintptr(index)+1)}, true
 	}
-	entry := EntryAt(v.Entry, 1)
+	entry := entryAt(v.Entry, 1)
 	for range index {
-		entry = EntryAt(entry, uintptr(entry.Next))
+		entry = entryAt(entry, uintptr(entry.Next))
 	}
 	return Node{Src: v.Src, Entry: entry}, true
 }
@@ -249,7 +247,7 @@ func (v Node) Get(key string) (Node, bool) {
 		return Node{}, false
 	}
 	if v.Entry.KeysHashed() {
-		return v.getHashedQuery(key, HashKey(key), count)
+		return v.getHashedQuery(key, hashKey(key), count)
 	}
 	return v.getPlain(key, count)
 }
@@ -270,33 +268,31 @@ func (v Node) GetCompiled(k CompiledKey) (Node, bool) {
 func (v Node) getPlain(key string, count int) (Node, bool) {
 	rawLen := uint32(len(key)) + 2
 	if v.Entry.Next == 2*uint32(count)+1 {
-		var found *IndexEntry
-		for member := 0; member < count; member++ {
-			keyEntry := EntryAt(v.Entry, uintptr(2*member)+1)
+		// Flat members have fixed offsets, so scan backward and stop at
+		// the first match: it is the last duplicate in document order.
+		for member := count - 1; member >= 0; member-- {
+			keyEntry := entryAt(v.Entry, uintptr(2*member)+1)
 			flags := keyEntry.Flags()
-			if flags&TapeFlagEscaped == 0 && keyEntry.End-keyEntry.Start != rawLen {
+			if flags&tapeFlagEscaped == 0 && keyEntry.End-keyEntry.Start != rawLen {
 				continue
 			}
 			if tapeKeyEqual(byteview.SliceRange(v.Src, keyEntry.Start, keyEntry.End), flags, key) {
-				found = EntryAt(keyEntry, 1)
+				return Node{Src: v.Src, Entry: entryAt(keyEntry, 1)}, true
 			}
 		}
-		if found == nil {
-			return Node{}, false
-		}
-		return Node{Src: v.Src, Entry: found}, true
+		return Node{}, false
 	}
-	keyEntry := EntryAt(v.Entry, 1)
+	keyEntry := entryAt(v.Entry, 1)
 	var found *IndexEntry
 	for member := 0; member < count; member++ {
-		valueEntry := EntryAt(keyEntry, 1)
+		valueEntry := entryAt(keyEntry, 1)
 		flags := keyEntry.Flags()
-		if (flags&TapeFlagEscaped != 0 || keyEntry.End-keyEntry.Start == rawLen) &&
+		if (flags&tapeFlagEscaped != 0 || keyEntry.End-keyEntry.Start == rawLen) &&
 			tapeKeyEqual(byteview.SliceRange(v.Src, keyEntry.Start, keyEntry.End), flags, key) {
 			found = valueEntry
 		}
 		if member+1 < count {
-			keyEntry = EntryAt(valueEntry, uintptr(valueEntry.Next))
+			keyEntry = entryAt(valueEntry, uintptr(valueEntry.Next))
 		}
 	}
 	if found == nil {
@@ -313,17 +309,17 @@ func (v Node) getHashedQuery(key string, queryHash uint32, count int) (Node, boo
 		}
 		return Node{}, false
 	}
-	keyEntry := EntryAt(v.Entry, 1)
+	keyEntry := entryAt(v.Entry, 1)
 	var found *IndexEntry
 	for member := 0; member < count; member++ {
-		valueEntry := EntryAt(keyEntry, 1)
+		valueEntry := entryAt(keyEntry, 1)
 		flags := keyEntry.Flags()
-		if (flags&TapeFlagEscaped != 0 || keyEntry.Next == queryHash) &&
+		if (flags&tapeFlagEscaped != 0 || keyEntry.Next == queryHash) &&
 			tapeKeyEqual(byteview.SliceRange(v.Src, keyEntry.Start, keyEntry.End), flags, key) {
 			found = valueEntry
 		}
 		if member+1 < count {
-			keyEntry = EntryAt(valueEntry, uintptr(valueEntry.Next))
+			keyEntry = entryAt(valueEntry, uintptr(valueEntry.Next))
 		}
 	}
 	if found == nil {
@@ -356,21 +352,24 @@ func (v Node) Pointer(pointer string) (Node, bool, error) {
 		case document.Object:
 			next, ok := cur.Get(token)
 			if !ok {
-				return Node{}, false, nil
+				return Node{}, false, validatePointerSyntax(pointer)
 			}
 			cur = next
 		case document.Array:
 			index, ok, err := parsePointerIndex(token)
 			if err != nil || !ok {
+				if err == nil {
+					err = validatePointerSyntax(pointer)
+				}
 				return Node{}, ok, err
 			}
 			next, ok := cur.Index(index)
 			if !ok {
-				return Node{}, false, nil
+				return Node{}, false, validatePointerSyntax(pointer)
 			}
 			cur = next
 		default:
-			return Node{}, false, nil
+			return Node{}, false, validatePointerSyntax(pointer)
 		}
 		i = j + 1
 	}
@@ -422,56 +421,12 @@ func (v Node) PointerTokens(tokens []CompiledPointerToken) (Node, bool, error) {
 	return cur, cur.Valid(), nil
 }
 
-// EntryAt steps offset entries forward within one tape.
-func EntryAt(entry *IndexEntry, offset uintptr) *IndexEntry {
+// entryAt steps offset entries forward within one tape.
+func entryAt(entry *IndexEntry, offset uintptr) *IndexEntry {
 	return (*IndexEntry)(unsafe.Add(unsafe.Pointer(entry), offset*unsafe.Sizeof(IndexEntry{})))
-}
-
-// tapeSourceBase returns the source pointer for bounded tape reads.
-func tapeSourceBase(src *byte) unsafe.Pointer {
-	return unsafe.Pointer(src)
 }
 
 // tapeKeyEqual compares a raw key span with its decoded query.
 func tapeKeyEqual(raw []byte, flags uint8, key string) bool {
-	if flags&TapeFlagEscaped == 0 {
-		return BytesEqualString(raw[1:len(raw)-1], key)
-	}
-	raw = raw[1 : len(raw)-1]
-	ki := 0
-	for i := 0; i < len(raw); {
-		if raw[i] != '\\' {
-			if ki >= len(key) || raw[i] != key[ki] {
-				return false
-			}
-			i++
-			ki++
-			continue
-		}
-		i++
-		if raw[i] != 'u' {
-			c := decodedSimpleEscape(raw[i])
-			if ki >= len(key) || key[ki] != c {
-				return false
-			}
-			i++
-			ki++
-			continue
-		}
-		u, _ := hex4(raw, i+1)
-		i += 5
-		r := rune(u)
-		if 0xD800 <= r && r <= 0xDBFF {
-			lo, _ := hex4(raw, i+2)
-			r = utf16.DecodeRune(r, rune(lo))
-			i += 6
-		}
-		var encoded [utf8.UTFMax]byte
-		n := utf8.EncodeRune(encoded[:], r)
-		if ki+n > len(key) || !BytesEqualString(encoded[:n], key[ki:ki+n]) {
-			return false
-		}
-		ki += n
-	}
-	return ki == len(key)
+	return jsoncmp.RawStringEqualString(raw, flags, key)
 }

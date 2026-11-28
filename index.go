@@ -1,10 +1,11 @@
 package vibejson
 
 import (
+	"encoding/binary"
 	"math/bits"
-	"unsafe"
 
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/scanner"
 )
 
 // The structural index is a fixed-width tape over validated source bytes.
@@ -12,81 +13,34 @@ import (
 
 // Flags apply only to their associated entry kinds.
 const (
-	TapeFlagEscaped = 1 << iota // string contains at least one escape sequence
-	TapeFlagKey                 // string is an object key
-	TapeFlagInt                 // number is a plain integer: optional minus, then digits only
+	tapeFlagEscaped = document.TapeFlagEscaped // string contains at least one escape sequence
+	tapeFlagKey     = document.TapeFlagKey     // string is an object key
+	tapeFlagInt     = document.TapeFlagInt     // number is a plain integer: optional minus, then digits only
 )
 
-// TapeFlagObjectKeysHashed marks an Object header whose key entries carry
+// tapeFlagObjectKeysHashed marks an Object header whose key entries carry
 // precomputed hashes. It reuses the string-only escaped bit.
-const TapeFlagObjectKeysHashed = TapeFlagEscaped
+const tapeFlagObjectKeysHashed = document.TapeFlagObjectKeysHashed
 
-// KeysHashed reports whether this Object header was enriched with per-key
-// hashes. It is meaningful only on an Object entry.
-func (e *IndexEntry) KeysHashed() bool {
-	return e.Flags()&TapeFlagObjectKeysHashed != 0
-}
-
-// The info word packs count, kind, and flags into one uint32, keeping entries
-// at four words (16 bytes). Count uses 26 bits, kind 3, and flags 3:
-//
-//	 31     29 28    26 25                        0
-//	+---------+--------+--------------------------+
-//	|  flags  |  kind  |          count           |
-//	+---------+--------+--------------------------+
-//
-// Count is meaningful only for containers; builders reject overflow.
+// Info word bitfield layout constants.
 const (
-	InfoCountBits         = 26
-	InfoKindBits          = 3
-	InfoCountMask  uint32 = 1<<InfoCountBits - 1
-	InfoKindShift         = InfoCountBits
-	InfoKindMask   uint32 = (1<<InfoKindBits - 1) << InfoKindShift
-	InfoFlagsShift        = InfoCountBits + InfoKindBits
-	InfoMaxCount   uint32 = InfoCountMask
+	infoCountBits  = document.InfoCountBits
+	infoKindBits   = document.InfoKindBits
+	infoCountMask  = document.InfoCountMask
+	infoKindShift  = document.InfoKindShift
+	infoKindMask   = document.InfoKindMask
+	infoFlagsShift = document.InfoFlagsShift
+	infoMaxCount   = document.InfoMaxCount
 )
 
 // IndexEntry is one compact structural entry. Its offsets and metadata must not
 // be modified while the Index or a derived Node is in use.
-type IndexEntry struct {
-	Start uint32
-	End   uint32
-	Next  uint32
-	Info  uint32
-}
+type IndexEntry = document.IndexEntry
 
-// Kind returns the entry's JSON kind.
-func (e *IndexEntry) Kind() document.Kind {
-	return document.Kind((e.Info & InfoKindMask) >> InfoKindShift)
-}
-
-// Flags returns the entry's tape Flags (escaped, key, integer).
-func (e *IndexEntry) Flags() uint8 {
-	return uint8(e.Info >> InfoFlagsShift)
-}
-
-// Count returns a container's direct element count. It is meaningful only for
-// arrays and objects; other kinds report zero.
-func (e *IndexEntry) Count() uint32 {
-	return e.Info & InfoCountMask
-}
-
-// PackInfo composes an info word from its parts. The caller guarantees count
+// packInfo composes an info word from its parts. The caller guarantees count
 // fits in infoCountBits; the builders check this before an entry is written.
-func PackInfo(count uint32, kind document.Kind, flags uint8) uint32 {
-	return count&InfoCountMask | uint32(kind)<<InfoKindShift | uint32(flags)<<InfoFlagsShift
-}
-
-// SetCount replaces the entry's element count, preserving kind and Flags.
-func (e *IndexEntry) SetCount(count uint32) {
-	e.Info = e.Info&^InfoCountMask | count&InfoCountMask
-}
-
-// BumpCount adds one to the entry's element count in place. count occupies the
-// low bits of Info, so an increment cannot disturb kind or Flags unless it
-// overflows the count field, which the builders prevent.
-func (e *IndexEntry) BumpCount() {
-	e.Info++
+func packInfo(count uint32, kind document.Kind, flags uint8) uint32 {
+	return document.PackInfo(count, kind, flags)
 }
 
 // Index is an immutable, zero-copy navigation index over validated JSON.
@@ -106,21 +60,21 @@ func buildIndexOptions(Src []byte, storage []IndexEntry, opts document.IndexOpti
 	// builder supplies the exact fallback error.
 	fallbackNumberMode := uint8(tapeNumberScalar)
 	if maxDepth >= fastWalkMaxDepth &&
-		len(Src) >= ValidBitmapMinBytes && len(Src) < indexBitmapMaxBytes {
-		if Entries, ok := buildIndexPositions(Src, storage); ok {
+		len(Src) >= validBitmapMinBytes && len(Src) < indexBitmapMaxBytes {
+		Entries, mode, ok := buildIndexPositions(Src, storage)
+		if ok {
 			index := Index{Src: Src, Entries: Entries}
 			if opts.HashKeys {
-				EnrichKeyHashes(&index)
+				enrichKeyHashes(&index)
 			}
 			return index, nil
 		}
-		fallbackNumberMode = indexFallbackNumberMode(Src)
+		fallbackNumberMode = mode
 	}
-	b := TapeBuilder{
+	b := tapeBuilder{
 		Src:      Src,
-		Base:     ByteSourceOf(Src).PointerAt(0),
 		Entries:  storage[:0],
-		Parent:   NoTapeParent,
+		Parent:   noTapeParent,
 		MaxDepth: maxDepth,
 	}
 	var status tapeParseStatus
@@ -130,21 +84,21 @@ func buildIndexOptions(Src []byte, storage []IndexEntry, opts document.IndexOpti
 		status = b.parseFast()
 	}
 	switch status {
-	case TapeParseOK:
-	case TapeParseFull:
+	case tapeParseOK:
+	case tapeParseFull:
 		return Index{}, document.ErrIndexFull
 	default:
 		b.Entries = storage[:0]
 		b.I = 0
 		b.sp = 0
-		b.Parent = NoTapeParent
+		b.Parent = noTapeParent
 		if err := b.parse(); err != nil {
 			return Index{}, err
 		}
 	}
 	index := Index{Src: Src, Entries: b.Entries}
 	if opts.HashKeys {
-		EnrichKeyHashes(&index)
+		enrichKeyHashes(&index)
 	}
 	return index, nil
 }
@@ -166,7 +120,7 @@ func (t Index) Len() int {
 
 // Root returns the document's top-level node.
 func (t Index) Root() Node {
-	return NodeFromEntries(t.Src, t.Entries)
+	return nodeFromEntries(t.Src, t.Entries)
 }
 
 // Pointer returns a JSON Pointer target. CompilePointer plus PointerCompiled is
@@ -180,10 +134,9 @@ func (t Index) PointerCompiled(pointer CompiledPointer) (Node, bool, error) {
 	return t.Root().PointerCompiled(pointer)
 }
 
-// TapeBuilder holds source, caller-provided entries, and parser state.
-type TapeBuilder struct {
+// tapeBuilder holds source, caller-provided entries, and parser state.
+type tapeBuilder struct {
 	Src      []byte
-	Base     unsafe.Pointer
 	Entries  []IndexEntry
 	Parent   uint32
 	I        int
@@ -191,8 +144,8 @@ type TapeBuilder struct {
 	MaxDepth int
 }
 
-// NoTapeParent marks the scope stack empty: no container is open.
-const NoTapeParent uint32 = ^uint32(0)
+// noTapeParent marks the scope stack empty: no container is open.
+const noTapeParent uint32 = ^uint32(0)
 
 // Number modes select the digit scanner used by the portable walk.
 const (
@@ -204,66 +157,69 @@ const (
 type tapeParseStatus uint8
 
 const (
-	// TapeParseOK reports that a fast tape walk completed successfully.
-	TapeParseOK tapeParseStatus = iota
+	// tapeParseOK reports that a fast tape walk completed successfully.
+	tapeParseOK tapeParseStatus = iota
 	tapeParseInvalid
-	// TapeParseFull reports that caller-provided tape storage was exhausted.
-	TapeParseFull
+	// tapeParseFull reports that caller-provided tape storage was exhausted.
+	tapeParseFull
 )
 
 // parseFast is the iterative fast builder. Invalid or deep input falls back to
 // the diagnostic parser.
-func (b *TapeBuilder) parseFast() tapeParseStatus {
+func (b *tapeBuilder) parseFast() tapeParseStatus {
 	b.skipSpace()
 	if b.I >= len(b.Src) {
 		return tapeParseInvalid
 	}
-	if status := b.WalkFast(); status != TapeParseOK {
+	if status := b.WalkFast(); status != tapeParseOK {
 		return status
 	}
 	b.skipSpace()
 	if b.I != len(b.Src) {
 		return tapeParseInvalid
 	}
-	return TapeParseOK
+	return tapeParseOK
 }
 
 // stringFast records one string entry starting at the opening quote.
-func (b *TapeBuilder) stringFast(start int, flags uint8) tapeParseStatus {
-	scanStart := start + 1
-	if start+9 <= len(b.Src) {
-		if m := stringSpecialMask(loadUint64LE(byteSourceFromPointer(b.Base).PointerAt(start + 1))); m != 0 {
-			j := start + 1 + bits.TrailingZeros64(m)/8
-			if b.Src[j] == '"' {
+func (b *tapeBuilder) stringFast(start int, flags uint8) tapeParseStatus {
+	src := b.Src
+	scanStart := uint(start) + 1
+	if scanStart+8 <= uint(len(src)) {
+		w := src[scanStart : scanStart+8]
+		if m := stringSpecialMask(binary.LittleEndian.Uint64(w)); m != 0 {
+			off := uint(bits.TrailingZeros64(m)) >> 3
+			j := scanStart + off
+			if w[off] == '"' {
 				if len(b.Entries) == cap(b.Entries) {
-					return TapeParseFull
+					return tapeParseFull
 				}
 				entry := len(b.Entries)
 				b.Entries = b.Entries[:entry+1]
-				b.Entries[entry] = IndexEntry{Start: uint32(start), End: uint32(j + 1), Next: 1, Info: PackInfo(0, document.String, flags)}
-				b.I = j + 1
-				return TapeParseOK
+				b.Entries[entry] = IndexEntry{Start: uint32(start), End: uint32(j + 1), Next: 1, Info: packInfo(0, document.String, flags)}
+				b.I = int(j + 1)
+				return tapeParseOK
 			}
 			scanStart = j
 		} else {
 			scanStart += 8
 		}
 	}
-	end, escaped, ok := scanJSONStringFastFrom(b.Src, b.Base, scanStart)
+	end, escaped, ok := scanJSONStringFastFrom(src, int(scanStart))
 	if !ok {
 		return tapeParseInvalid
 	}
 	if escaped {
-		flags |= TapeFlagEscaped
+		flags |= tapeFlagEscaped
 	}
 	if len(b.Entries) == cap(b.Entries) {
-		return TapeParseFull
+		return tapeParseFull
 	}
 	entry := len(b.Entries)
 	b.Entries = b.Entries[:entry+1]
-	b.Entries[entry] = IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: PackInfo(0, document.String, flags)}
+	b.Entries[entry] = IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: packInfo(0, document.String, flags)}
 	b.I = end
-	return TapeParseOK
+	return tapeParseOK
 }
 
 // fastWalkMaxDepth bounds the fixed on-stack scope stack.
@@ -271,9 +227,13 @@ const fastWalkMaxDepth = 64
 
 // WalkFast is the allocation-free iterative tape builder. It adapts the
 // state-machine shape of simdjson's stage 2 walk; see LICENSE-SIMDJSON.
-func (b *TapeBuilder) WalkFast() tapeParseStatus {
-	n := len(b.Src)
-	base := b.Base
+func (b *tapeBuilder) WalkFast() tapeParseStatus {
+	src := b.Src
+	n := uint(len(src))
+	entIdx := uint(len(b.Entries))
+	entCap := uint(cap(b.Entries))
+	b.Entries = b.Entries[:entCap]
+	entries := b.Entries
 
 	var entryStack [fastWalkMaxDepth]uint32
 	var countStack [fastWalkMaxDepth]uint32
@@ -286,25 +246,37 @@ func (b *TapeBuilder) WalkFast() tapeParseStatus {
 		depthLimit = fastWalkMaxDepth
 	}
 
-	i := b.I
+	i := uint(b.I)
 	var c byte
 
 value:
-	switch fastByteAt(base, i) {
+	if i >= n {
+		b.Entries = b.Entries[:entIdx]
+		return tapeParseInvalid
+	}
+	switch ch := src[i]; ch {
 	case '{':
 		if sp >= depthLimit {
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
-		if len(b.Entries) == cap(b.Entries) {
-			return TapeParseFull
+		if entIdx >= entCap {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseFull
 		}
-		entry := uint32(len(b.Entries))
-		b.Entries = b.Entries[:entry+1]
-		b.Entries[entry] = IndexEntry{Start: uint32(i), Info: PackInfo(0, document.Object, 0)}
-		i, c = nextSignificantFast(base, n, i+1)
+		entry := uint32(entIdx)
+		entries[entIdx] = IndexEntry{Start: uint32(i), Info: packInfo(0, document.Object, 0)}
+		entIdx++
+		i++
+		if i < n && src[i] > ' ' {
+			c = src[i]
+		} else {
+			ni, nc := nextSignificantFast(src, int(i))
+			i, c = uint(ni), nc
+		}
 		if c == '}' {
-			b.Entries[entry].End = uint32(i + 1)
-			b.Entries[entry].Next = uint32(len(b.Entries)) - entry
+			entries[entry].End = uint32(i + 1)
+			entries[entry].Next = uint32(entIdx) - entry
 			i++
 			goto scopeEnd
 		}
@@ -315,22 +287,30 @@ value:
 		goto objectKey
 	case '[':
 		if sp >= depthLimit {
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
-		if len(b.Entries) == cap(b.Entries) {
-			return TapeParseFull
+		if entIdx >= entCap {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseFull
 		}
-		entry := uint32(len(b.Entries))
-		b.Entries = b.Entries[:entry+1]
-		b.Entries[entry] = IndexEntry{Start: uint32(i), Info: PackInfo(0, document.Array, 0)}
-		i, c = nextSignificantFast(base, n, i+1)
+		entry := uint32(entIdx)
+		entries[entIdx] = IndexEntry{Start: uint32(i), Info: packInfo(0, document.Array, 0)}
+		entIdx++
+		i++
+		if i < n && src[i] > ' ' {
+			c = src[i]
+		} else {
+			ni, nc := nextSignificantFast(src, int(i))
+			i, c = uint(ni), nc
+		}
 		if i >= n {
-			// The first element is read below, so reject end of input first.
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
 		if c == ']' {
-			b.Entries[entry].End = uint32(i + 1)
-			b.Entries[entry].Next = uint32(len(b.Entries)) - entry
+			entries[entry].End = uint32(i + 1)
+			entries[entry].Next = uint32(entIdx) - entry
 			i++
 			goto scopeEnd
 		}
@@ -338,54 +318,196 @@ value:
 		countStack[sp] = 0
 		arrayStack[sp] = true
 		sp++
-		// i and c point at the first element.
 		goto value
 	case '"':
-		if status := b.stringFast(i, 0); status != TapeParseOK {
-			return status
+		if entIdx >= entCap {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseFull
 		}
-		i = b.I
-		goto scopeEnd
-	case 't':
-		if i+4 > n || loadUint32LE(byteSourceFromPointer(base).PointerAt(i)) != wordTrueLE {
+		start := i
+		scanStart := i + 1
+		if scanStart+16 <= n {
+			w0 := src[scanStart : scanStart+8]
+			if m0 := stringSpecialMask(binary.LittleEndian.Uint64(w0)); m0 != 0 {
+				off := uint(bits.TrailingZeros64(m0)) >> 3
+				j := scanStart + off
+				if w0[off] == '"' {
+					entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j + 1), Next: 1, Info: packInfo(0, document.String, 0)}
+					entIdx++
+					i = j + 1
+					goto scopeEnd
+				}
+				scanStart = j
+			} else {
+				w1 := src[scanStart+8 : scanStart+16]
+				if m1 := stringSpecialMask(binary.LittleEndian.Uint64(w1)); m1 != 0 {
+					off := uint(bits.TrailingZeros64(m1)) >> 3
+					j := scanStart + 8 + off
+					if w1[off] == '"' {
+						entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j + 1), Next: 1, Info: packInfo(0, document.String, 0)}
+						entIdx++
+						i = j + 1
+						goto scopeEnd
+					}
+					scanStart = j
+				} else {
+					scanStart += 16
+					var endIdx int
+					if n-scanStart >= 32 {
+						endIdx = scanner.IndexStringSpecialLong(src, int(scanStart))
+					} else {
+						endIdx = scanStringSpecial(src, int(scanStart))
+					}
+					if uint(endIdx) < n && src[uint(endIdx)] == '"' {
+						entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(endIdx + 1), Next: 1, Info: packInfo(0, document.String, 0)}
+						entIdx++
+						i = uint(endIdx + 1)
+						goto scopeEnd
+					}
+					scanStart = uint(endIdx)
+				}
+			}
+		} else if scanStart+8 <= n {
+			w := src[scanStart : scanStart+8]
+			if m := stringSpecialMask(binary.LittleEndian.Uint64(w)); m != 0 {
+				off := uint(bits.TrailingZeros64(m)) >> 3
+				j := scanStart + off
+				if w[off] == '"' {
+					entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j + 1), Next: 1, Info: packInfo(0, document.String, 0)}
+					entIdx++
+					i = j + 1
+					goto scopeEnd
+				}
+				scanStart = j
+			} else {
+				scanStart += 8
+			}
+		}
+		end, escaped, ok := scanJSONStringFastFrom(src, int(scanStart))
+		if !ok {
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
-		if status := b.emitScalar(i, i+4, document.Bool, 0); status != TapeParseOK {
-			return status
+		var flags uint8
+		if escaped {
+			flags = tapeFlagEscaped
 		}
+		entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: packInfo(0, document.String, flags)}
+		entIdx++
+		i = uint(end)
+		goto scopeEnd
+	case 't':
+		if i+4 > n || binary.LittleEndian.Uint32(src[i:i+4]) != wordTrueLE {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseInvalid
+		}
+		if entIdx >= entCap {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseFull
+		}
+		entries[entIdx] = IndexEntry{Start: uint32(i), End: uint32(i + 4), Next: 1, Info: packInfo(0, document.Bool, 0)}
+		entIdx++
 		i += 4
 		goto scopeEnd
 	case 'f':
-		if i+5 > n || loadUint32LE(byteSourceFromPointer(base).PointerAt(i+1)) != wordAlseLE {
+		if i+5 > n || binary.LittleEndian.Uint32(src[i+1:i+5]) != wordAlseLE {
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
-		if status := b.emitScalar(i, i+5, document.Bool, 0); status != TapeParseOK {
-			return status
+		if entIdx >= entCap {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseFull
 		}
+		entries[entIdx] = IndexEntry{Start: uint32(i), End: uint32(i + 5), Next: 1, Info: packInfo(0, document.Bool, 0)}
+		entIdx++
 		i += 5
 		goto scopeEnd
 	case 'n':
-		if i+4 > n || loadUint32LE(byteSourceFromPointer(base).PointerAt(i)) != wordNullLE {
+		if i+4 > n || binary.LittleEndian.Uint32(src[i:i+4]) != wordNullLE {
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
-		if status := b.emitScalar(i, i+4, document.Null, 0); status != TapeParseOK {
-			return status
+		if entIdx >= entCap {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseFull
 		}
+		entries[entIdx] = IndexEntry{Start: uint32(i), End: uint32(i + 4), Next: 1, Info: packInfo(0, document.Null, 0)}
+		entIdx++
 		i += 4
 		goto scopeEnd
 	default:
-		ch := fastByteAt(base, i)
-		if ch != '-' && !IsDigit(ch) {
+		if entIdx >= entCap {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseFull
+		}
+		start := i
+		if ch == '-' {
+			i++
+			if i >= n {
+				b.Entries = b.Entries[:entIdx]
+				return tapeParseInvalid
+			}
+			ch = src[i]
+		}
+		if isOneNine(ch) {
+			j := i + 1
+			for j < n && isDigit(src[j]) {
+				j++
+			}
+			if j == n {
+				entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j), Next: 1, Info: packInfo(0, document.Number, tapeFlagInt)}
+				entIdx++
+				i = j
+				goto scopeEnd
+			}
+			nc := src[j]
+			if nc != '.' && nc != 'e' && nc != 'E' {
+				entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j), Next: 1, Info: packInfo(0, document.Number, tapeFlagInt)}
+				entIdx++
+				i = j
+				goto scopeEnd
+			}
+			if nc == '.' && j+1 < n && isDigit(src[j+1]) {
+				j += 2
+				for j < n && isDigit(src[j]) {
+					j++
+				}
+				if j == n || (src[j] != 'e' && src[j] != 'E') {
+					entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j), Next: 1, Info: packInfo(0, document.Number, 0)}
+					entIdx++
+					i = j
+					goto scopeEnd
+				}
+			} else if (nc == 'e' || nc == 'E') && j+1 < n && isDigit(src[j+1]) {
+				j += 2
+				for j < n && isDigit(src[j]) {
+					j++
+				}
+				entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j), Next: 1, Info: packInfo(0, document.Number, 0)}
+				entIdx++
+				i = j
+				goto scopeEnd
+			}
+		} else if ch == '0' {
+			j := i + 1
+			if j == n || (src[j] != '.' && src[j] != 'e' && src[j] != 'E' && !isDigit(src[j])) {
+				entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j), Next: 1, Info: packInfo(0, document.Number, tapeFlagInt)}
+				entIdx++
+				i = j
+				goto scopeEnd
+			}
+		} else {
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
-		end, integer, ok := scanNumberFastTagged(base, n, i)
+		end, integer, ok := scanNumberFastTagged(src, int(start))
 		if !ok {
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
-		if status := b.emitScalar(i, end, document.Number, numberFlags(integer)); status != TapeParseOK {
-			return status
-		}
-		i = end
+		entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: packInfo(0, document.Number, numberFlags(integer))}
+		entIdx++
+		i = uint(end)
 		goto scopeEnd
 	}
 
@@ -393,17 +515,81 @@ value:
 	// read the member value. c holds the byte at i.
 objectKey:
 	if c != '"' {
+		b.Entries = b.Entries[:entIdx]
 		return tapeParseInvalid
 	}
-	if status := b.stringFast(i, TapeFlagKey); status != TapeParseOK {
-		return status
+	if entIdx >= entCap {
+		b.Entries = b.Entries[:entIdx]
+		return tapeParseFull
 	}
-	i, c = nextSignificantFast(base, n, b.I)
+	{
+		start := i
+		scanStart := i + 1
+		if scanStart+8 <= n {
+			w := src[scanStart : scanStart+8]
+			if m := stringSpecialMask(binary.LittleEndian.Uint64(w)); m != 0 {
+				off := uint(bits.TrailingZeros64(m)) >> 3
+				j := scanStart + off
+				if w[off] == '"' {
+					entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(j + 1), Next: 1, Info: packInfo(0, document.String, tapeFlagKey)}
+					entIdx++
+					i = j + 1
+					if (off < 7 && w[off+1] == ':') || (off == 7 && i < n && src[i] == ':') {
+						i++
+						if i < n && src[i] > ' ' {
+							goto value
+						}
+						i = uint(skipSpaceFast(src, int(i)))
+						if i >= n {
+							b.Entries = b.Entries[:entIdx]
+							return tapeParseInvalid
+						}
+						goto value
+					}
+					goto keyColon
+				}
+				scanStart = j
+			} else {
+				scanStart += 8
+			}
+		}
+		end, escaped, ok := scanJSONStringFastFrom(src, int(scanStart))
+		if !ok {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseInvalid
+		}
+		flags := uint8(tapeFlagKey)
+		if escaped {
+			flags |= tapeFlagEscaped
+		}
+		entries[entIdx] = IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: packInfo(0, document.String, flags)}
+		entIdx++
+		i = uint(end)
+	}
+keyColon:
+	if i < n && src[i] == ':' {
+		i++
+		if i < n && src[i] > ' ' {
+			goto value
+		}
+		i = uint(skipSpaceFast(src, int(i)))
+		if i >= n {
+			b.Entries = b.Entries[:entIdx]
+			return tapeParseInvalid
+		}
+		goto value
+	}
+	{
+		ni, nc := nextSignificantFast(src, int(i))
+		i, c = uint(ni), nc
+	}
 	if c != ':' {
+		b.Entries = b.Entries[:entIdx]
 		return tapeParseInvalid
 	}
-	i = skipSpaceFast(base, n, i+1)
+	i = uint(skipSpaceFast(src, int(i+1)))
 	if i >= n {
+		b.Entries = b.Entries[:entIdx]
 		return tapeParseInvalid
 	}
 	goto value
@@ -413,42 +599,62 @@ objectKey:
 	// container, either to its next member or past its closing bracket.
 scopeEnd:
 	if sp == 0 {
-		b.I = i
-		return TapeParseOK
+		b.Entries = b.Entries[:entIdx]
+		b.I = int(i)
+		return tapeParseOK
+	}
+	if i < n && src[i] > ' ' {
+		c = src[i]
+	} else {
+		ni, nc := nextSignificantFast(src, int(i))
+		i, c = uint(ni), nc
 	}
 	{
-		i, c = nextSignificantFast(base, n, i)
 		top := sp - 1
 		entry := entryStack[top]
 		if arrayStack[top] {
 			if c == ',' {
 				countStack[top]++
-				i = skipSpaceFast(base, n, i+1)
+				i++
+				if i < n && src[i] > ' ' {
+					goto value
+				}
+				i = uint(skipSpaceFast(src, int(i)))
 				if i >= n {
+					b.Entries = b.Entries[:entIdx]
 					return tapeParseInvalid
 				}
 				goto value
 			}
 			if c != ']' {
+				b.Entries = b.Entries[:entIdx]
 				return tapeParseInvalid
 			}
 		} else {
 			if c == ',' {
 				countStack[top]++
-				i, c = nextSignificantFast(base, n, i+1)
+				i++
+				if i < n && src[i] > ' ' {
+					c = src[i]
+				} else {
+					ni, nc := nextSignificantFast(src, int(i))
+					i, c = uint(ni), nc
+				}
 				goto objectKey
 			}
 			if c != '}' {
+				b.Entries = b.Entries[:entIdx]
 				return tapeParseInvalid
 			}
 		}
 		count := countStack[top] + 1
-		if count > InfoMaxCount {
+		if count > infoMaxCount {
+			b.Entries = b.Entries[:entIdx]
 			return tapeParseInvalid
 		}
-		b.Entries[entry].End = uint32(i + 1)
-		b.Entries[entry].SetCount(count)
-		b.Entries[entry].Next = uint32(len(b.Entries)) - entry
+		entries[entry].End = uint32(i + 1)
+		entries[entry].SetCount(count)
+		entries[entry].Next = uint32(entIdx) - entry
 		i++
 		sp--
 		goto scopeEnd
@@ -459,20 +665,20 @@ scopeEnd:
 // classification the scanner just reported.
 func numberFlags(integer bool) uint8 {
 	if integer {
-		return TapeFlagInt
+		return tapeFlagInt
 	}
 	return 0
 }
 
 // emitScalar records a scalar entry spanning [start,end).
-func (b *TapeBuilder) emitScalar(start, end int, kind document.Kind, flags uint8) tapeParseStatus {
+func (b *tapeBuilder) emitScalar(start, end int, kind document.Kind, flags uint8) tapeParseStatus {
 	if len(b.Entries) == cap(b.Entries) {
-		return TapeParseFull
+		return tapeParseFull
 	}
 	entry := len(b.Entries)
 	b.Entries = b.Entries[:entry+1]
-	b.Entries[entry] = IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: PackInfo(0, kind, flags)}
-	return TapeParseOK
+	b.Entries[entry] = IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: packInfo(0, kind, flags)}
+	return tapeParseOK
 }
 
 // parse is the diagnostic tape builder: it produces the same tape as
@@ -481,7 +687,7 @@ func (b *TapeBuilder) emitScalar(start, end int, kind document.Kind, flags uint8
 // containers and advances their parents, with the scope stack threaded
 // through the open containers' next words (pushContainer/finishContainer)
 // instead of held in a side allocation.
-func (b *TapeBuilder) parse() error {
+func (b *tapeBuilder) parse() error {
 	b.skipSpace()
 	completed := false
 	for {
@@ -526,7 +732,7 @@ func (b *TapeBuilder) parse() error {
 				return nil
 			}
 			frame := &b.Entries[b.Parent]
-			if frame.Count() == InfoMaxCount {
+			if frame.Count() == infoMaxCount {
 				return document.ErrIndexTooLarge
 			}
 			frame.BumpCount()
@@ -570,7 +776,7 @@ func (b *TapeBuilder) parse() error {
 // value parses one value's opening token at the cursor: scalars are emitted
 // complete, containers as still-open headers whose entry number the caller
 // pushes on the scope stack.
-func (b *TapeBuilder) value() (document.Kind, int, error) {
+func (b *tapeBuilder) value() (document.Kind, int, error) {
 	b.skipSpace()
 	if b.I >= len(b.Src) {
 		return document.Invalid, 0, syntaxError(b.Src, b.I, "expected value")
@@ -602,22 +808,22 @@ func (b *TapeBuilder) value() (document.Kind, int, error) {
 		}
 		flags := uint8(0)
 		if escaped {
-			flags |= TapeFlagEscaped
+			flags |= tapeFlagEscaped
 		}
 		return b.scalarAt(document.String, start, end, flags)
 	case '[':
 		b.I++
-		entry, err := b.add(IndexEntry{Start: uint32(start), Info: PackInfo(0, document.Array, 0)})
+		entry, err := b.add(IndexEntry{Start: uint32(start), Info: packInfo(0, document.Array, 0)})
 		return document.Array, entry, err
 	case '{':
 		b.I++
-		entry, err := b.add(IndexEntry{Start: uint32(start), Info: PackInfo(0, document.Object, 0)})
+		entry, err := b.add(IndexEntry{Start: uint32(start), Info: packInfo(0, document.Object, 0)})
 		return document.Object, entry, err
 	default:
-		if fastByteAt(b.Base, b.I) != '-' && !IsDigit(fastByteAt(b.Base, b.I)) {
+		if b.Src[b.I] != '-' && !isDigit(b.Src[b.I]) {
 			return document.Invalid, 0, syntaxError(b.Src, b.I, "unexpected byte while parsing value")
 		}
-		end, integer, ok := scanNumberFastTagged(b.Base, len(b.Src), b.I)
+		end, integer, ok := scanNumberFastTagged(b.Src, b.I)
 		if !ok {
 			_, msg := scanNumber(b.Src, b.I)
 			return document.Invalid, 0, syntaxError(b.Src, start, msg)
@@ -628,19 +834,19 @@ func (b *TapeBuilder) value() (document.Kind, int, error) {
 }
 
 // scalar emits a scalar entry ending at the cursor.
-func (b *TapeBuilder) scalar(kind document.Kind, start int, flags uint8) (document.Kind, int, error) {
+func (b *tapeBuilder) scalar(kind document.Kind, start int, flags uint8) (document.Kind, int, error) {
 	return b.scalarAt(kind, start, b.I, flags)
 }
 
 // scalarAt emits a complete scalar entry spanning [start, end).
-func (b *TapeBuilder) scalarAt(kind document.Kind, start, end int, flags uint8) (document.Kind, int, error) {
-	entry, err := b.add(IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: PackInfo(0, kind, flags)})
+func (b *tapeBuilder) scalarAt(kind document.Kind, start, end int, flags uint8) (document.Kind, int, error) {
+	entry, err := b.add(IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: packInfo(0, kind, flags)})
 	return kind, entry, err
 }
 
 // objectKey parses one member key string and its colon, emitting the key
 // entry, and leaves the cursor at the member value.
-func (b *TapeBuilder) objectKey() error {
+func (b *tapeBuilder) objectKey() error {
 	b.skipSpace()
 	if b.I >= len(b.Src) || b.Src[b.I] != '"' {
 		return syntaxError(b.Src, b.I, "expected object key string")
@@ -650,11 +856,11 @@ func (b *TapeBuilder) objectKey() error {
 	if err != nil {
 		return err
 	}
-	flags := uint8(TapeFlagKey)
+	flags := uint8(tapeFlagKey)
 	if escaped {
-		flags |= TapeFlagEscaped
+		flags |= tapeFlagEscaped
 	}
-	if _, err := b.add(IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: PackInfo(0, document.String, flags)}); err != nil {
+	if _, err := b.add(IndexEntry{Start: uint32(start), End: uint32(end), Next: 1, Info: packInfo(0, document.String, flags)}); err != nil {
 		return err
 	}
 	b.skipSpace()
@@ -667,8 +873,8 @@ func (b *TapeBuilder) objectKey() error {
 
 // string scans the string starting at the cursor, preferring the vector
 // scanner and deferring to the diagnostic scanner for the exact error.
-func (b *TapeBuilder) string() (end int, escaped bool, err error) {
-	end, escaped, ok := scanJSONStringFast(b.Src, b.Base, b.I, len(b.Src) <= 64)
+func (b *tapeBuilder) string() (end int, escaped bool, err error) {
+	end, escaped, ok := scanJSONStringFast(b.Src, b.I, len(b.Src) <= 64)
 	if ok {
 		b.I = end
 		return end, escaped, nil
@@ -683,7 +889,7 @@ func (b *TapeBuilder) string() (end int, escaped bool, err error) {
 }
 
 // add appends one entry within the caller's storage capacity.
-func (b *TapeBuilder) add(entry IndexEntry) (int, error) {
+func (b *tapeBuilder) add(entry IndexEntry) (int, error) {
 	if len(b.Entries) == cap(b.Entries) {
 		return 0, document.ErrIndexFull
 	}
@@ -697,7 +903,7 @@ func (b *TapeBuilder) add(entry IndexEntry) (int, error) {
 // stack from the header's next word and overwrites that word with the
 // subtree size, completing the entry (rewrite 1 -> 2 of the next-word story
 // in the file comment).
-func (b *TapeBuilder) finishContainer() {
+func (b *tapeBuilder) finishContainer() {
 	entry := b.Parent
 	e := &b.Entries[entry]
 	b.Parent = e.Next
@@ -708,13 +914,13 @@ func (b *TapeBuilder) finishContainer() {
 
 // pushContainer opens a container: the header's next word temporarily holds
 // the previous scope head, forming the linked stack finishContainer pops.
-func (b *TapeBuilder) pushContainer(entry int) {
+func (b *tapeBuilder) pushContainer(entry int) {
 	b.Entries[entry].Next = b.Parent
 	b.Parent = uint32(entry)
 	b.sp++
 }
 
-// SkipSpace advances the cursor past insignificant whitespace.
-func (b *TapeBuilder) skipSpace() {
-	b.I = skipSpaceFast(b.Base, len(b.Src), b.I)
+// skipSpace advances the cursor past insignificant whitespace.
+func (b *tapeBuilder) skipSpace() {
+	b.I = skipSpaceFast(b.Src, b.I)
 }

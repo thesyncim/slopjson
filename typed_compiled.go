@@ -1,6 +1,7 @@
 package vibejson
 
 import (
+	"reflect"
 	"unsafe"
 )
 
@@ -52,7 +53,7 @@ func (cursor *decoderCursor) decodeCompiled(node *typedNode, dst unsafe.Pointer)
 	case typedMap:
 		return cursor.decodeCompiledMap(node, dst)
 	case typedAny:
-		return cursor.decodeCompiledAny(dst)
+		return cursor.decodeCompiledAnyValue((*any)(dst), false)
 	case typedBytes:
 		return cursor.decodeCompiledBytes(node, dst)
 	case typedUnmarshalerJSON:
@@ -62,27 +63,20 @@ func (cursor *decoderCursor) decodeCompiled(node *typedNode, dst unsafe.Pointer)
 	case typedUnmarshalerSimd:
 		return cursor.decodeViaSimdHook(node, dst)
 	case typedIface:
-		return cursor.decodeCompiledIface(node, dst)
-	default:
-		return cursor.decodeCompiledInlineKind(node, dst)
-	}
-	if err == nil {
-		return nil
-	}
-	return retagCompiledError(err, node.typ)
-}
-
-func (cursor *decoderCursor) decodeCompiledInlineKind(node *typedNode, dst unsafe.Pointer) error {
-	switch node.kind {
+		return cursor.decodeCompiledIfaceValue(node, reflect.NewAt(node.typ, dst).Elem(), false)
 	case typedAnyInline:
-		return cursor.decodeCompiledAnyInline(dst)
+		return cursor.decodeCompiledAnyValue((*any)(dst), true)
 	case typedIfaceInline:
-		return cursor.decodeCompiledIfaceInline(node, dst)
+		return cursor.decodeCompiledIfaceValue(node, reflect.NewAt(node.typ, dst).Elem(), true)
 	case typedPointerReplace:
-		return cursor.decodeCompiledPointerReplace(node, dst)
+		return cursor.decodeCompiledPointerReplace(node, dst, true)
 	case typedSliceReplace, typedMapReplace, typedBytesReplace:
 		return cursor.decodeCompiledReferenceReplace(node, dst)
 	default:
 		return &DecodeError{Offset: cursor.i, Type: node.typ, Reason: "invalid compiled operation"}
 	}
+	if err == nil {
+		return nil
+	}
+	return retagCompiledError(err, node.typ)
 }

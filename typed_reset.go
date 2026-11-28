@@ -14,7 +14,9 @@ func resetTyped(node *typedNode, dst unsafe.Pointer) {
 		return
 	}
 	if node.ready {
-		applyTypedReset(node, node.reset, dst)
+		for i := range node.reset {
+			applyTypedResetOp(node, &node.reset[i], dst)
+		}
 		return
 	}
 	switch node.baseKind {
@@ -135,7 +137,7 @@ func appendTypedReset(ops []typedResetOp, node *typedNode, offset uintptr) []typ
 	}
 	switch node.baseKind {
 	case typedBool, typedInt, typedUint, typedFloat:
-		return appendTypedClear(ops, offset, node.size)
+		return appendTypedClear(ops, offset, node.size, uintptr(node.typ.Align()))
 	case typedString, typedNumber:
 		return append(ops, typedResetOp{offset: offset, kind: typedResetString})
 	case typedSlice, typedBytes:
@@ -171,7 +173,7 @@ func appendTypedReset(ops []typedResetOp, node *typedNode, offset uintptr) []typ
 		return ops
 	case typedArray:
 		if typedRawClearable(node.elem) {
-			return appendTypedClear(ops, offset, node.size)
+			return appendTypedClear(ops, offset, node.size, uintptr(node.typ.Align()))
 		}
 		for i := 0; i < node.length; i++ {
 			ops = appendTypedReset(ops, node.elem, offset+uintptr(i)*node.elem.size)
@@ -191,35 +193,28 @@ func typedRawClearable(node *typedNode) bool {
 	}
 }
 
-func appendTypedClear(ops []typedResetOp, offset, size uintptr) []typedResetOp {
+func appendTypedClear(ops []typedResetOp, offset, size, alignment uintptr) []typedResetOp {
+	// Equal size does not imply equal alignment: an eight-byte byte array
+	// can start at any address. Only widen a clear when its type guarantees
+	// the native store's alignment; the byte clear handles every other case.
 	kind := typedResetBytes
 	switch size {
 	case 1:
 		kind = typedResetByte
 	case 2:
-		kind = typedResetUint16
+		if alignment >= uintptr(reflect.TypeFor[uint16]().Align()) {
+			kind = typedResetUint16
+		}
 	case 4:
-		kind = typedResetUint32
+		if alignment >= uintptr(reflect.TypeFor[uint32]().Align()) {
+			kind = typedResetUint32
+		}
 	case 8:
-		kind = typedResetUint64
+		if alignment >= uintptr(reflect.TypeFor[uint64]().Align()) {
+			kind = typedResetUint64
+		}
 	}
 	return append(ops, typedResetOp{offset: offset, size: size, kind: kind})
-}
-
-func resetTypedIgnored(node *typedNode, dst unsafe.Pointer) {
-	ops := node.reset
-	if len(ops) == 0 || ops[0].kind != typedResetIgnoredStart {
-		return
-	}
-	for i := 1; i < len(ops) && ops[i].kind != typedResetIgnoredEnd; i++ {
-		applyTypedResetOp(node, &ops[i], dst)
-	}
-}
-
-func applyTypedReset(node *typedNode, ops []typedResetOp, dst unsafe.Pointer) {
-	for i := range ops {
-		applyTypedResetOp(node, &ops[i], dst)
-	}
 }
 
 func applyTypedResetOp(node *typedNode, op *typedResetOp, dst unsafe.Pointer) {

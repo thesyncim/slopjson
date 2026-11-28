@@ -9,34 +9,6 @@ import (
 	"unsafe"
 )
 
-// valueInterfaceAt copies T into an interface. Calling a value-receiver method
-// on that interface cannot expose p to user code.
-func valueInterfaceAt(typ reflect.Type, p unsafe.Pointer) any {
-	return reflect.NewAt(typ, p).Elem().Interface()
-}
-
-// pointerInterfaceAt exposes an addressable caller-owned value through its
-// ordinary *T interface. No pointer is hidden from escape analysis: if user
-// code retains the receiver, the runtime keeps the source storage alive just
-// as it would for a direct Go method call.
-func pointerInterfaceAt(typ reflect.Type, p unsafe.Pointer) any {
-	return reflect.NewAt(typ, p).Interface()
-}
-
-func copyMethodReceiverBack(typ reflect.Type, dst unsafe.Pointer, shadow reflect.Value) {
-	if !shadow.IsValid() {
-		return
-	}
-	if typ.Kind() == reflect.Pointer {
-		pointer := *(*unsafe.Pointer)(dst)
-		if pointer != nil {
-			reflect.NewAt(typ.Elem(), pointer).Elem().Set(shadow.Elem())
-		}
-		return
-	}
-	reflect.NewAt(typ, dst).Elem().Set(shadow.Elem())
-}
-
 // decodeViaUnmarshaler feeds the raw bytes of the next JSON value to the
 // destination's UnmarshalJSON, exactly one validated value, null included.
 func (cursor *decoderCursor) decodeViaUnmarshaler(node *typedNode, dst unsafe.Pointer) error {
@@ -59,13 +31,26 @@ func (cursor *decoderCursor) decodeViaUnmarshaler(node *typedNode, dst unsafe.Po
 		}
 		return nil
 	}
+	if node.typ == rawMessageReflectType {
+		target := (*json.RawMessage)(dst)
+		*target = append((*target)[:0], raw...)
+		return nil
+	}
 	receiver, shadow := cursor.receiverAt(node, dst)
 	unmarshaler, ok := receiver.(json.Unmarshaler)
 	if !ok {
 		return &DecodeError{Offset: start, Type: node.typ, Reason: "invalid compiled operation"}
 	}
 	err := unmarshaler.UnmarshalJSON(raw)
-	copyMethodReceiverBack(node.typ, dst, shadow)
+	if shadow.IsValid() {
+		if node.typ.Kind() == reflect.Pointer {
+			if pointer := *(*unsafe.Pointer)(dst); pointer != nil {
+				reflect.NewAt(node.typ.Elem(), pointer).Elem().Set(shadow.Elem())
+			}
+		} else {
+			reflect.NewAt(node.typ, dst).Elem().Set(shadow.Elem())
+		}
+	}
 	if err != nil {
 		return &DecodeError{Offset: start, Type: node.typ, Reason: err.Error()}
 	}
@@ -133,31 +118,28 @@ func (cursor *decoderCursor) decodeViaTextUnmarshaler(node *typedNode, dst unsaf
 		return &DecodeError{Offset: start, Type: node.typ, Reason: "invalid compiled operation"}
 	}
 	err = unmarshaler.UnmarshalText(text)
-	copyMethodReceiverBack(node.typ, dst, shadow)
+	if shadow.IsValid() {
+		if node.typ.Kind() == reflect.Pointer {
+			if pointer := *(*unsafe.Pointer)(dst); pointer != nil {
+				reflect.NewAt(node.typ.Elem(), pointer).Elem().Set(shadow.Elem())
+			}
+		} else {
+			reflect.NewAt(node.typ, dst).Elem().Set(shadow.Elem())
+		}
+	}
 	if err != nil {
 		return &DecodeError{Offset: start, Type: node.typ, Reason: err.Error()}
 	}
 	return nil
 }
 
-// encodeMarshaler dispatches MarshalJSON or MarshalText, compacting and
-// re-escaping custom JSON exactly like encoding/json.
-func (e *encodeState) encodeMarshaler(node *typedNode, src unsafe.Pointer) error {
-	if node.encKind == typedTime {
-		return e.encodeTime(src)
-	}
-	if node.encKind == typedMarshalerSimd {
-		if e.nonAddr && node.encNonAddrKind != typedMarshalerSimd {
-			return e.encodeKind(node, src, node.encNonAddrKind)
-		}
-		return e.encodeViaSimdHook(node, src)
-	}
-	return e.encodeMarshalerKind(node, src, node.encKind)
-}
-
 func (e *encodeState) encodeMarshalerKind(node *typedNode, src unsafe.Pointer, kind typedKind) error {
+	if node.typ == rawMessageReflectType && kind == typedMarshalerJSON {
+		return e.encodeRawMessage(*(*json.RawMessage)(src))
+	}
 	var boxed any
-	if node.typ.Kind() == reflect.Pointer {
+	typKind := node.typ.Kind()
+	if typKind == reflect.Pointer {
 		pointer := *(*unsafe.Pointer)(src)
 		if pointer == nil {
 			e.dst = append(e.dst, "null"...)
@@ -166,18 +148,22 @@ func (e *encodeState) encodeMarshalerKind(node *typedNode, src unsafe.Pointer, k
 		// T is itself a pointer. Copying that pointer into an ordinary
 		// interface preserves the caller's pointee identity and makes any
 		// retention visible to the GC.
-		boxed = valueInterfaceAt(node.typ, src)
+		boxed = reflect.NewAt(node.typ, src).Elem().Interface()
 	} else if node.encNonAddrKind == kind {
 		// The compiler set encNonAddrKind to this marshaler kind exactly
 		// when the value type itself implements the interface, so the
 		// per-call reflect.Implements probes compile down to this compare.
 		if e.scratch == nil || node.encScratch < 0 {
-			boxed = valueInterfaceAt(node.typ, src)
+			boxed = reflect.NewAt(node.typ, src).Elem().Interface()
 		} else {
 			slot := &e.scratch.marshalers[node.encScratch]
 			slot.value.Set(reflect.NewAt(node.typ, src).Elem())
 			boxed = slot.boxed
 		}
+	} else if typKind == reflect.Interface {
+		// A typed marshaler interface can intentionally call a nil receiver.
+		// Box the interface value; a pointer to the interface has no methods.
+		boxed = reflect.NewAt(node.typ, src).Elem().Interface()
 	} else if e.nonAddr {
 		// The value type does not implement the interface and the value is
 		// not addressable, so encoding/json cannot call the pointer-receiver
@@ -187,7 +173,7 @@ func (e *encodeState) encodeMarshalerKind(node *typedNode, src unsafe.Pointer, k
 		// Addressable pointer-receiver marshalers follow direct Go method-call
 		// semantics. The runtime-built interface keeps caller storage alive if
 		// user code retains the receiver; no detached shadow is needed.
-		boxed = pointerInterfaceAt(node.typ, src)
+		boxed = reflect.NewAt(node.typ, src).Interface()
 	}
 
 	if kind == typedMarshalerJSON {
@@ -199,19 +185,7 @@ func (e *encodeState) encodeMarshalerKind(node *typedNode, src unsafe.Pointer, k
 		if err != nil {
 			return &EncodeError{Reason: "MarshalJSON: " + err.Error()}
 		}
-		if out, ok := appendCleanMarshalerOutput(e.dst, data); ok {
-			e.dst = out
-			return nil
-		}
-		compacted, err := AppendCompact(e.dst, data)
-		if err != nil {
-			return &EncodeError{Reason: "MarshalJSON produced invalid JSON: " + err.Error()}
-		}
-		if e.escapeHTML {
-			compacted = escapeHTMLInPlaceTail(compacted, len(e.dst))
-		}
-		e.dst = compacted
-		return nil
+		return e.appendMarshalerJSON(data)
 	}
 	marshaler, ok := boxed.(encoding.TextMarshaler)
 	if !ok {
@@ -221,7 +195,37 @@ func (e *encodeState) encodeMarshalerKind(node *typedNode, src unsafe.Pointer, k
 	if err != nil {
 		return &EncodeError{Reason: "MarshalText: " + err.Error()}
 	}
-	e.dst = appendEncodedJSONString(e.dst, string(text), e.escapeHTML)
+	e.dst = appendEncodedJSONBytes(e.dst, text, e.escapeHTML)
+	return nil
+}
+
+func (e *encodeState) encodeRawMessage(data json.RawMessage) error {
+	if data == nil {
+		e.dst = append(e.dst, "null"...)
+		return nil
+	}
+	return e.appendMarshalerJSON(data)
+}
+
+func (e *encodeState) appendMarshalerJSON(data []byte) error {
+	remainingDepth := DefaultMaxDepth - e.depth
+	// Every container requires at least two bytes. The fast validator
+	// uses the full depth limit, so only reuse it when that limit applies
+	// or the output cannot exhaust the enclosing value's remaining depth.
+	if e.depth == 0 || len(data)/2 <= remainingDepth {
+		if out, ok := appendCleanMarshalerOutput(e.dst, data); ok {
+			e.dst = out
+			return nil
+		}
+	}
+	compacted, err := appendCompactLimit(e.dst, data, remainingDepth)
+	if err != nil {
+		return &EncodeError{Reason: "MarshalJSON produced invalid JSON: " + err.Error()}
+	}
+	if e.escapeHTML {
+		compacted = escapeHTMLInPlaceTail(compacted, len(e.dst))
+	}
+	e.dst = compacted
 	return nil
 }
 
@@ -292,18 +296,28 @@ func escapeHTMLInPlaceTail(buf []byte, from int) []byte {
 	return append(buf[:from], escaped...)
 }
 
-// computeEncPtrMarshaler marks encHasPtrMarshaler bottom-up. A pointer-only
-// marshaler leaf qualifies; a struct or array qualifies when it reaches one
-// through fields or elements without crossing a pointer, slice, or map, which
-// restore or independently handle addressability. Every reachable node is
-// visited so its own subtree is marked; cycles resolve to false because a
-// cycle must pass through a pointer.
-func computeEncPtrMarshaler(node *typedNode, active map[*typedNode]bool) bool {
-	if node == nil || active[node] {
+// prepareEncoderAddressability marks every compiled node, including inline
+// values and structural fallbacks behind custom methods. Visiting the compiler's
+// inventory avoids repeatedly walking shared subgraphs through pointer edges.
+func (c *typedCompiler) prepareEncoderAddressability() {
+	done := make(map[*typedNode]bool)
+	for _, node := range c.nodes {
+		computeEncPtrMarshaler(node, done)
+	}
+}
+
+// computeEncPtrMarshaler propagates pointer-only methods through fields and
+// array elements whose addressability follows their containing value. These
+// by-value edges are acyclic under Go's type rules. Pointer hops, slices, and
+// maps restore or independently determine addressability and stop propagation.
+func computeEncPtrMarshaler(node *typedNode, done map[*typedNode]bool) bool {
+	if node == nil {
 		return false
 	}
-	active[node] = true
-	defer delete(active, node)
+	if done[node] {
+		return node.encHasPtrMarshaler
+	}
+	done[node] = true
 
 	has := false
 	switch node.encKind {
@@ -314,16 +328,16 @@ func computeEncPtrMarshaler(node *typedNode, active map[*typedNode]bool) bool {
 	case typedStruct:
 		program := node.encodeProgram
 		for i := range program.encFields {
-			child := computeEncPtrMarshaler(program.encFields[i].node, active)
-			switch program.encFields[i].encOp {
-			case typedOpMarshaler, typedOpStruct, typedOpArray:
+			field := &program.encFields[i]
+			if field.hop < 0 {
+				// Recursive compilation can leave a field's cached operation
+				// unset. The completed child node has the authoritative kind.
+				child := computeEncPtrMarshaler(field.node, done)
 				has = has || child
 			}
 		}
 	case typedArray:
-		has = computeEncPtrMarshaler(node.elem, active)
-	case typedPointer, typedSlice, typedMap:
-		computeEncPtrMarshaler(node.elem, active)
+		has = computeEncPtrMarshaler(node.elem, done)
 	}
 	node.encHasPtrMarshaler = has
 	return has

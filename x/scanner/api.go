@@ -16,6 +16,12 @@ func IndexStringSpecial(src []byte, start int) int {
 	return scanStringSpecial(src, start)
 }
 
+// IndexStringSpecialLong enters the vector scanner directly when available,
+// skipping the short-string word probes for callers that already probed.
+func IndexStringSpecialLong(src []byte, start int) int {
+	return scanStringSpecialLong(src, start)
+}
+
 // IndexStringSyntax returns the first quote, backslash, or control byte at or
 // after start. Internal callers must prove 0 <= start <= len(src).
 func IndexStringSyntax(src []byte, start int) int {
@@ -76,26 +82,12 @@ func ByteEqualMask64(word uint64, value byte) uint64 {
 // CopyStringPrefix copies the prefix that needs no JSON string escaping. It
 // returns -1 for a short destination or overlapping slices.
 func CopyStringPrefix(dst, src []byte) int {
-	if len(dst) < len(src) {
-		return -1
-	}
-	dst = dst[:len(src)]
-	if slicesOverlap(dst, src) {
-		return -1
-	}
 	return copyStringPrefix(dst, src)
 }
 
 // CopyHTMLStringPrefix is CopyStringPrefix with '<', '>', and '&' in the stop
 // set.
 func CopyHTMLStringPrefix(dst, src []byte) int {
-	if len(dst) < len(src) {
-		return -1
-	}
-	dst = dst[:len(src)]
-	if slicesOverlap(dst, src) {
-		return -1
-	}
 	return copyHTMLStringPrefix(dst, src)
 }
 

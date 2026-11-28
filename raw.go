@@ -1,6 +1,8 @@
 package vibejson
 
 import (
+	"encoding/binary"
+	"math/bits"
 	"strconv"
 
 	"github.com/thesyncim/vibejson/document"
@@ -43,7 +45,7 @@ func (r RawValue) Kind() document.Kind {
 	case '{':
 		return document.Object
 	default:
-		if r.Src[0] == '-' || IsDigit(r.Src[0]) {
+		if r.Src[0] == '-' || isDigit(r.Src[0]) {
 			return document.Number
 		}
 		return document.Invalid
@@ -80,7 +82,7 @@ func (r RawValue) NumberText() (string, bool) {
 	if !validNumber(r.Src) {
 		return "", false
 	}
-	return OwnedBytesString(r.Src), true
+	return ownedBytesString(r.Src), true
 }
 
 // Int64 parses r as an int64 JSON number.
@@ -88,22 +90,20 @@ func (r RawValue) Int64() (int64, bool) {
 	if len(r.Src) == 0 {
 		return 0, false
 	}
-	source := numberSourceOf(r.Src)
-	base := source.PointerAt(0)
 	// Validate and classify the complete number in one pass.
-	end, integer, ok := scanNumberFastTagged(base, len(r.Src), 0)
+	end, integer, ok := scanNumberFastTagged(r.Src, 0)
 	if !ok || end != len(r.Src) || !integer {
 		return 0, false
 	}
 	i := 0
-	negative := fastByteAt(base, i) == '-'
+	negative := r.Src[0] == '-'
 	if negative {
 		i++
 	}
 	// Wide values need strconv's overflow check.
-	value, ok := parseTapeDigitsUint64(base, i, end)
+	value, ok := parseTapeDigitsUint64(r.Src, i, end)
 	if !ok {
-		n, err := strconv.ParseInt(OwnedBytesString(r.Src), 10, 64)
+		n, err := strconv.ParseInt(ownedBytesString(r.Src), 10, 64)
 		return n, err == nil
 	}
 	if negative {
@@ -123,13 +123,11 @@ func (r RawValue) Uint64() (uint64, bool) {
 	if len(r.Src) == 0 {
 		return 0, false
 	}
-	source := numberSourceOf(r.Src)
-	base := source.PointerAt(0)
-	end, integer, ok := scanNumberFastTagged(base, len(r.Src), 0)
-	if !ok || end != len(r.Src) || !integer || fastByteAt(base, 0) == '-' {
+	end, integer, ok := scanNumberFastTagged(r.Src, 0)
+	if !ok || end != len(r.Src) || !integer || r.Src[0] == '-' {
 		return 0, false
 	}
-	return tapeUint64(base, 0, end)
+	return tapeUint64(r.Src, 0, end)
 }
 
 // Float64 parses r as a float64 JSON number.
@@ -137,14 +135,12 @@ func (r RawValue) Float64() (float64, bool) {
 	if len(r.Src) == 0 {
 		return 0, false
 	}
-	source := numberSourceOf(r.Src)
-	base := source.PointerAt(0)
 	// Validate the complete number, then use the shared float parser.
-	end, _, ok := scanNumberFastTagged(base, len(r.Src), 0)
+	end, _, ok := scanNumberFastTagged(r.Src, 0)
 	if !ok || end != len(r.Src) {
 		return 0, false
 	}
-	return tapeFloat64(base, 0, len(r.Src))
+	return tapeFloat64(r.Src, 0, len(r.Src))
 }
 
 // Text returns r as an unquoted JSON string.
@@ -161,7 +157,7 @@ func (r RawValue) Text() (string, bool, error) {
 		return "", true, syntaxError(r.Src, s.i, "unexpected data after string")
 	}
 	if !escaped {
-		return OwnedBytesString(r.Src[start:end]), true, nil
+		return ownedBytesString(r.Src[start:end]), true, nil
 	}
 	p := parser{src: r.Src, maxDepth: DefaultMaxDepth, zeroCopy: true}
 	text, err := p.parseString()
@@ -311,6 +307,9 @@ func GetRawOptions(src []byte, pointer string, opts Options) (RawValue, bool, er
 	return raw, ok, nil
 }
 
+// In last-wins mode, findValue and findCompiledValue consume the whole value
+// even when returning a PointerError. This lets ancestors replace lookup errors
+// at duplicate keys without rescanning already validated subtrees.
 type rawSeeker struct {
 	src            []byte
 	i              int
@@ -320,7 +319,10 @@ type rawSeeker struct {
 }
 
 func (s *rawSeeker) skipSpace() {
-	s.i = SkipSpace(s.src, s.i)
+	if uint(s.i) < uint(len(s.src)) && s.src[s.i] > ' ' {
+		return
+	}
+	s.i = skipSpaceFast(s.src, s.i)
 }
 
 func (s *rawSeeker) captureValue(depth int) (RawValue, bool, error) {
@@ -368,6 +370,13 @@ func (s *rawSeeker) findArray(depth, tokenStart int, pointer string) (RawValue, 
 	}
 	index, indexOK, err := parsePointerIndex(token)
 	if err != nil {
+		if !s.stopAfterFound {
+			// Last-wins lookups leave the complete candidate consumed on
+			// pointer errors, so an enclosing duplicate can replace them.
+			if syntaxErr := s.skipValue(depth - 1); syntaxErr != nil {
+				return RawValue{}, false, syntaxErr
+			}
+		}
 		return RawValue{}, false, err
 	}
 
@@ -379,14 +388,21 @@ func (s *rawSeeker) findArray(depth, tokenStart int, pointer string) (RawValue, 
 	}
 
 	var (
-		raw RawValue
-		ok  bool
+		raw        RawValue
+		ok         bool
+		pointerErr error
 	)
 	for elem := 0; ; elem++ {
 		s.skipSpace()
 		if indexOK && elem == index {
 			raw, ok, err = s.findValue(depth, nextToken, pointer)
-			if err != nil || s.done {
+			if err != nil {
+				if _, isPointerError := err.(*document.PointerError); !isPointerError || s.stopAfterFound {
+					return RawValue{}, false, err
+				}
+				pointerErr, err = err, nil
+			}
+			if s.done {
 				return raw, ok, err
 			}
 		} else {
@@ -404,7 +420,7 @@ func (s *rawSeeker) findArray(depth, tokenStart int, pointer string) (RawValue, 
 			s.i++
 		case ']':
 			s.i++
-			return raw, ok, nil
+			return raw, ok, pointerErr
 		default:
 			return RawValue{}, false, syntaxError(s.src, s.i, "expected comma or closing bracket in array")
 		}
@@ -429,8 +445,9 @@ func (s *rawSeeker) findObject(depth, tokenStart int, pointer string) (RawValue,
 	}
 
 	var (
-		raw RawValue
-		ok  bool
+		raw        RawValue
+		ok         bool
+		pointerErr error
 	)
 	for {
 		s.skipSpace()
@@ -453,7 +470,17 @@ func (s *rawSeeker) findObject(depth, tokenStart int, pointer string) (RawValue,
 		s.skipSpace()
 		if matched {
 			raw, ok, err = s.findValue(depth, nextToken, pointer)
-			if err != nil || s.done {
+			if err != nil {
+				if _, isPointerError := err.(*document.PointerError); !isPointerError || s.stopAfterFound {
+					return RawValue{}, false, err
+				}
+				// The failed candidate is consumed. A later duplicate can
+				// replace its lookup error without revalidating the subtree.
+				pointerErr, err = err, nil
+			} else {
+				pointerErr = nil
+			}
+			if s.done {
 				return raw, ok, err
 			}
 		} else {
@@ -471,7 +498,7 @@ func (s *rawSeeker) findObject(depth, tokenStart int, pointer string) (RawValue,
 			s.i++
 		case '}':
 			s.i++
-			return raw, ok, nil
+			return raw, ok, pointerErr
 		default:
 			return RawValue{}, false, syntaxError(s.src, s.i, "expected comma or closing brace in object")
 		}
@@ -508,6 +535,11 @@ func (s *rawSeeker) findCompiledArray(depth, tokenIndex int, pointer CompiledPoi
 	token := pointer.Tokens[tokenIndex]
 	index, indexOK, err := token.arrayIndex()
 	if err != nil {
+		if !s.stopAfterFound {
+			if syntaxErr := s.skipValue(depth - 1); syntaxErr != nil {
+				return RawValue{}, false, syntaxErr
+			}
+		}
 		return RawValue{}, false, err
 	}
 
@@ -519,15 +551,22 @@ func (s *rawSeeker) findCompiledArray(depth, tokenIndex int, pointer CompiledPoi
 	}
 
 	var (
-		raw RawValue
-		ok  bool
+		raw        RawValue
+		ok         bool
+		pointerErr error
 	)
 	nextToken := tokenIndex + 1
 	for elem := 0; ; elem++ {
 		s.skipSpace()
 		if indexOK && elem == index {
 			raw, ok, err = s.findCompiledValue(depth, nextToken, pointer)
-			if err != nil || s.done {
+			if err != nil {
+				if _, isPointerError := err.(*document.PointerError); !isPointerError || s.stopAfterFound {
+					return RawValue{}, false, err
+				}
+				pointerErr, err = err, nil
+			}
+			if s.done {
 				return raw, ok, err
 			}
 		} else {
@@ -545,7 +584,7 @@ func (s *rawSeeker) findCompiledArray(depth, tokenIndex int, pointer CompiledPoi
 			s.i++
 		case ']':
 			s.i++
-			return raw, ok, nil
+			return raw, ok, pointerErr
 		default:
 			return RawValue{}, false, syntaxError(s.src, s.i, "expected comma or closing bracket in array")
 		}
@@ -566,8 +605,9 @@ func (s *rawSeeker) findCompiledObject(depth, tokenIndex int, pointer CompiledPo
 	}
 
 	var (
-		raw RawValue
-		ok  bool
+		raw        RawValue
+		ok         bool
+		pointerErr error
 	)
 	nextToken := tokenIndex + 1
 	for {
@@ -591,7 +631,17 @@ func (s *rawSeeker) findCompiledObject(depth, tokenIndex int, pointer CompiledPo
 		s.skipSpace()
 		if matched {
 			raw, ok, err = s.findCompiledValue(depth, nextToken, pointer)
-			if err != nil || s.done {
+			if err != nil {
+				if _, isPointerError := err.(*document.PointerError); !isPointerError || s.stopAfterFound {
+					return RawValue{}, false, err
+				}
+				// Only the final duplicate determines the target or lookup
+				// error; the failed candidate has already been consumed.
+				pointerErr, err = err, nil
+			} else {
+				pointerErr = nil
+			}
+			if s.done {
 				return raw, ok, err
 			}
 		} else {
@@ -609,7 +659,7 @@ func (s *rawSeeker) findCompiledObject(depth, tokenIndex int, pointer CompiledPo
 			s.i++
 		case '}':
 			s.i++
-			return raw, ok, nil
+			return raw, ok, pointerErr
 		default:
 			return RawValue{}, false, syntaxError(s.src, s.i, "expected comma or closing brace in object")
 		}
@@ -618,7 +668,7 @@ func (s *rawSeeker) findCompiledObject(depth, tokenIndex int, pointer CompiledPo
 
 func (s *rawSeeker) keyMatches(token string, keyStart, keyEnd int, escaped bool) (bool, error) {
 	if !escaped {
-		return BytesEqualString(s.src[keyStart:keyEnd], token), nil
+		return bytesEqualString(s.src[keyStart:keyEnd], token), nil
 	}
 	p := parser{src: s.src, i: keyStart - 1, maxDepth: s.maxDepth, zeroCopy: true}
 	key, err := p.parseString()
@@ -631,6 +681,17 @@ func (s *rawSeeker) keyMatches(token string, keyStart, keyEnd int, escaped bool)
 func (s *rawSeeker) parseStringRaw() (start, end int, escaped bool, err error) {
 	s.i++
 	start = s.i
+	if start+8 <= len(s.src) {
+		word := binary.LittleEndian.Uint64(s.src[start : start+8])
+		if m := stringSpecialMask(word); m != 0 {
+			off := bits.TrailingZeros64(m) >> 3
+			if byte(word>>(uint(off)*8)) == '"' {
+				end = start + off
+				s.i = end + 1
+				return start, end, false, nil
+			}
+		}
+	}
 	for {
 		j := scanStringSpecial(s.src, s.i)
 		if j >= len(s.src) {
@@ -667,6 +728,17 @@ func (s *rawSeeker) parseStringRaw() (start, end int, escaped bool, err error) {
 }
 
 func (s *rawSeeker) skipValue(depth int) error {
+	if s.maxDepth == DefaultMaxDepth && uint(s.i) < uint(len(s.src)) {
+		if end, ok := validValueFast(s.src, s.i, s.src[s.i], depth); ok {
+			s.i = end
+			return nil
+		}
+	}
+	return s.skipValueSlow(depth)
+}
+
+//go:noinline
+func (s *rawSeeker) skipValueSlow(depth int) error {
 	v := validator{src: s.src, i: s.i, maxDepth: s.maxDepth}
 	if err := v.parseValue(depth); err != nil {
 		return err
@@ -709,9 +781,9 @@ func validatePointerSyntax(pointer string) error {
 	return nil
 }
 
-// BytesEqualString compares without allocating: the conversion inside the
+// bytesEqualString compares without allocating: the conversion inside the
 // comparison does not escape, so it compiles to a length check plus memequal
 // rather than a byte loop — object-key lookups sit on this.
-func BytesEqualString(b []byte, s string) bool {
+func bytesEqualString(b []byte, s string) bool {
 	return string(b) == s
 }
